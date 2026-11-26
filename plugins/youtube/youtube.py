@@ -1602,6 +1602,7 @@ def to_strm(method):
                 ## -- END
 
                 ## -- BUILD VIDEO NFO FILE
+                m = re.match(r"S(\d+)E(\d+)", formatted_title)
                 n.nfo(
                     "episode",
                     "{}/{}/{}".format(
@@ -1618,8 +1619,8 @@ def to_strm(method):
                         "upload_date" : upload_date,
                         "year" : year,
                         "plot" : description.replace('\n', ' <br/>\n '),
-                        "season" : "1",
-                        "episode" : "",
+                        "season"  : m.group(1) if m else str(year),
+                        "episode" : m.group(2) if m else "",
                         "preview" : thumbnail,
                         "runtime" : runtime_minutes,
                         "duration_seconds" : duration_seconds or ""
