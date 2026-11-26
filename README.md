@@ -15,7 +15,7 @@
   * On Windows make sure "Add Python to PATH" is checked during install.
 * **FFmpeg** https://ffmpeg.org/ — must be available on the system `PATH` (`ffmpeg -version` from a terminal should work).
 * **yt-dlp** https://github.com/yt-dlp/yt-dlp — must be available on the system `PATH` as a binary (`yt-dlp --version` must work from a terminal), because ytdlp2STRM calls it as an external process.
-  * `pip install -r requierments.txt` installs the Python package, but on some systems the entry-point binary is not picked up on `PATH`. If that happens, install it as a binary instead:
+  * `pip install -r requirements.txt` installs the Python package, but on some systems the entry-point binary is not picked up on `PATH`. If that happens, install it as a binary instead:
     * Windows (PowerShell): `winget install yt-dlp.yt-dlp`
     * Linux (Debian/Ubuntu): `sudo apt install yt-dlp` or grab the release binary from the yt-dlp repo.
     * macOS: `brew install yt-dlp`.
@@ -28,9 +28,9 @@
 ```console
 cd /opt && git clone https://github.com/fe80Grau/ytdlp2STRM.git
 ```
-* Install requierments.txt
+* Install requirements.txt
 ```console
-cd /opt/ytdlp2STRM && pip install -r requierments.txt
+cd /opt/ytdlp2STRM && pip install -r requirements.txt
 ```
 * Copy service file to system services folder
 ```console
@@ -64,7 +64,7 @@ $ProjectPath = 'C:\ProgramData\ytdlp2STRM'
 # Replace this example with the full path to your python.exe (or venv python.exe).
 $PythonExe = 'C:\Python311\python.exe'
 Set-Location -LiteralPath $ProjectPath
-& $PythonExe -m pip install -r ./requierments.txt
+& $PythonExe -m pip install -r ./requirements.txt
 & $PythonExe -m pip check
 ```
 

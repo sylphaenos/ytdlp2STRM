@@ -125,17 +125,18 @@ class worker:
                 break
             try:
                 yield line.decode('utf-8')
-            except:
+            except Exception:
                 yield line.decode('latin-1')
 
 
     def run_command(self):
         process = subprocess.Popen(shlex.split(self.command), stdout=subprocess.PIPE)
         while True:
+            raw_line = process.stdout.readline().rstrip()
             try:
-                output = process.stdout.readline().rstrip().decode('utf-8')
-            except:
-                output = process.stdout.readline().rstrip().decode('latin-1')
+                output = raw_line.decode('utf-8')
+            except UnicodeDecodeError:
+                output = raw_line.decode('latin-1')
             if output == '' and process.poll() is not None:
                 break
             if output:
@@ -168,7 +169,7 @@ class worker:
             try:
                 with requests.get(self.command, stream=True) as r:
                     time.sleep(5)  # Esperamos 5 segundos y luego cancelamos la solicitud
-            except:
+            except Exception:
                 log_text = ("error on preloading {}".format(self.command))
                 l.log("worker", log_text)
 

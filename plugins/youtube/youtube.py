@@ -48,23 +48,23 @@ videos_limit = config["videos_limit"]
 try:
     cookies = config["cookies"]
     cookie_value = config["cookie_value"]
-except:
+except Exception:
     cookies = 'cookies-from-browser'
     cookie_value = 'chrome'
 
 try:
     lang = config["lang"]
-except:
+except Exception:
     lang = 'en'
 
 try:
     episode_format = config["episode_format"]
-except:
+except Exception:
     episode_format = 'sequential'
 
 try:
     video_quality = str(config["video_quality"]).strip().lower()
-except:
+except Exception:
     video_quality = "best"
 
 def _get_video_quality_height():
@@ -91,37 +91,37 @@ def _quality_cache_tag():
 
 try:
     download_subtitles = str(config["download_subtitles"]).lower() in ("true", "1", "yes", "on")
-except:
+except Exception:
     download_subtitles = False
 
 try:
     convert_subtitles_to_srt = str(config["convert_subtitles_to_srt"]).lower() in ("true", "1", "yes", "on")
-except:
+except Exception:
     convert_subtitles_to_srt = False
 
 try:
     keep_vtt_subtitles = str(config["keep_vtt_subtitles"]).lower() in ("true", "1", "yes", "on")
-except:
+except Exception:
     keep_vtt_subtitles = True
 
 try:
     direct_stream_cache_hours = int(config["direct_stream_cache_hours"])
-except:
+except Exception:
     direct_stream_cache_hours = 4
 
 try:
     direct_serve_media_playlist = str(config["direct_serve_media_playlist"]).lower() in ("true", "1", "yes", "on")
-except:
+except Exception:
     direct_serve_media_playlist = False
 
 try:
     direct_prewarm_latest_per_channel = int(config["direct_prewarm_latest_per_channel"])
-except:
+except Exception:
     direct_prewarm_latest_per_channel = 1
 
 try:
     direct_prewarm_neighbors = str(config["direct_prewarm_neighbors"]).lower() in ("true", "1", "yes", "on")
-except:
+except Exception:
     direct_prewarm_neighbors = True
 
 source_platform = "youtube"
@@ -522,105 +522,38 @@ class Youtube:
         return sanitize(self.channel_name)
      
     def get_channel_description(self):
-        #get description
-        if platform.system() == "Linux":
-            command = [
-                'yt-dlp', 
-                self.channel_url, 
-                '--write-description', 
-                '--playlist-items', '0',
-                '--output', '"{}/{}.description"'.format(
-                    media_folder, 
-                    sanitize(self.channel_name)
-                )
-            ]
-            self.set_cookies(command)
-            self.set_language(command)
-            self.set_proxy(command)
-            command = (
-                command 
-                + [
-                    '>', 
-                    '/dev/null', 
-                    '2>&1',
-                    '&&', 
-                    'cat', 
-                    '"{}/{}.description"'.format(
-                        media_folder, 
-                        sanitize(
-                            self.channel_name
-                        )
-                    )
-                ]
-            )
-            
+        # Run yt-dlp without a shell. The channel name comes from YouTube, so
+        # it must never be read by a shell (it can contain $(...) or `...`).
+        description_file = os.path.join(
+            media_folder,
+            "{}.description".format(sanitize(self.channel_name))
+        )
+        command = [
+            'yt-dlp',
+            '--write-description',
+            '--playlist-items', '0',
+            '--output', description_file,
+            self.channel_url,
+        ]
+        self.set_cookies(command)
+        self.set_language(command)
+        self.set_proxy(command)
+        subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
 
-            self.channel_description = w.worker(command).shell()
-            try:
-                os.remove("{}/{}.description".format(media_folder,sanitize(self.channel_name)))
-            except:
-                pass
-        else:
-            command = [
-                'yt-dlp', 
-                '--write-description', 
-                '--playlist-items', '0',
-                '--output', '"{}/{}.description"'.format(
-                    media_folder, 
-                    sanitize(
-                        self.channel_name
-                    )
-                ),
-                self.channel_url, 
-            ]
-            self.set_cookies(command)
-            self.set_language(command)
-            self.set_proxy(command)
-            command = (
-                command 
-                + [
-                    '>', 
-                    'nul', 
-                    '2>&1', 
-                    '&&', 
-                    'more', 
-                    '"{}/{}.description"'.format(
-                        media_folder,
-                        sanitize(
-                            self.channel_name
-                        )
-                    )
-                ]
-            )
-
-            try:
-                self.channel_description = w.worker(command).shell()
-            except:
-                d_file = open(
-                    "{}/{}.description".format(
-                        media_folder,
-                        sanitize(
-                            self.channel_name
-                        )
-                    ),
-                    'r',
-                    encoding='utf-8'
-                )
-
+        self.channel_description = ""
+        try:
+            with open(description_file, 'r', encoding='utf-8', errors='replace') as d_file:
                 self.channel_description = d_file.read()
-                d_file.close()
-
-            try:
-                os.remove(
-                    "{}/{}.description".format(
-                        media_folder,
-                        sanitize(
-                            self.channel_name
-                        )
-                    )
-                )
-            except:
-                pass
+        except Exception:
+            pass
+        try:
+            os.remove(description_file)
+        except Exception:
+            pass
 
         return self.channel_description
     
@@ -895,7 +828,7 @@ def _convert_vtt_file_to_srt(vtt_path):
     if not keep_vtt_subtitles:
         try:
             os.remove(vtt_path)
-        except:
+        except Exception:
             pass
     return True
 
@@ -968,7 +901,7 @@ def _resolve_direct_m3u8(youtube_id):
             if "manifest_url" in fmt.keys():
                 m3u8_url = fmt["manifest_url"]
                 break
-    except:
+    except Exception:
         pass 
 
     if not m3u8_url:
@@ -1018,7 +951,7 @@ def _get_stream_inf_height(info):
         return None
     try:
         return int(match.group(1))
-    except:
+    except Exception:
         return None
 
 def _is_direct_stream_cache_valid(cache_path):
@@ -1050,7 +983,7 @@ def _load_direct_stream_from_disk(youtube_id):
             with open(cache_path, 'r', encoding='utf-8') as f:
                 content = f.read()
                 return content
-        except:
+        except Exception:
             pass
     return None
 
@@ -1105,7 +1038,7 @@ def _extract_direct_video_id_from_strm(strm_path):
         match = re.search(r'/youtube/(?:direct|redirect)/([^/?\s]+)', content)
         if match:
             return match.group(1)
-    except:
+    except Exception:
         pass
     return None
 
@@ -1252,7 +1185,7 @@ def filter_and_modify_bandwidth(m3u8_content, subtitle_info=None, youtube_id=Non
             url = lines[i + 1]
             try:
                 bandwidth = int(info.split("BANDWIDTH=")[1].split(",")[0])
-            except:
+            except Exception:
                 bandwidth = 0
 
             desired_lang = not sel_by_lang
@@ -1289,7 +1222,7 @@ def filter_and_modify_bandwidth(m3u8_content, subtitle_info=None, youtube_id=Non
                 url = lines[i + 1]
                 try:
                     bandwidth = int(info.split("BANDWIDTH=")[1].split(",")[0])
-                except:
+                except Exception:
                     bandwidth = 0
                 max_height = _get_video_quality_height()
                 stream_height = _get_stream_inf_height(info)
@@ -1307,7 +1240,7 @@ def filter_and_modify_bandwidth(m3u8_content, subtitle_info=None, youtube_id=Non
                 url = lines[i + 1]
                 try:
                     bandwidth = int(info.split("BANDWIDTH=")[1].split(",")[0])
-                except:
+                except Exception:
                     bandwidth = 0
                 if bandwidth > highest_bandwidth:
                     highest_bandwidth = bandwidth
@@ -1439,7 +1372,7 @@ def to_strm(method):
             # Get channel_id from first video to create channel folder and NFO
             first_video = videos[0]
             channel_id = first_video['channel_id']
-            youtube_channel_folder = first_video['uploader_id'].replace('/user/','@').replace('/streams','')
+            youtube_channel_folder = (first_video.get('uploader_id') or channel_id).replace('/user/','@').replace('/streams','')
             
             # Create channel folder
             channel_folder = sanitize(
@@ -1487,7 +1420,7 @@ def to_strm(method):
                 # Kodi/Jellyfin/Emby <runtime> is expressed in minutes.
                 runtime_minutes = max(1, (duration_seconds + 59) // 60) if duration_seconds else ""
                 year = date.year
-                youtube_channel = video['uploader_id']
+                youtube_channel = video.get('uploader_id') or channel_id
                 youtube_channel_folder = youtube_channel.replace('/user/','@').replace('/streams','')
                 # In `iframe` mode the STRM points directly to the public YouTube
                 # watch URL, so players that support web/iframe playback (or the
@@ -1584,11 +1517,8 @@ def to_strm(method):
                     n.nfo(
                         "tvshow",
                         "{}/{}".format(
-                            media_folder, 
-                            "{} [{}]".format(
-                                youtube_channel,
-                                channel_id
-                            )
+                            media_folder,
+                            channel_folder
                         ),
                         {
                             "title" : channel_name,  # Use friendly name instead of @-handle
@@ -1606,11 +1536,8 @@ def to_strm(method):
                 n.nfo(
                     "episode",
                     "{}/{}/{}".format(
-                        media_folder, 
-                        "{} [{}]".format(
-                            youtube_channel,
-                            channel_id
-                        ),
+                        media_folder,
+                        channel_folder,
                         season_folder
                     ),
                     {
@@ -1685,7 +1612,8 @@ def direct(youtube_id, remote_addr):
             Youtube().set_language(command)
             Youtube().set_proxy(command)
             sd_url = w.worker(command).output()
-            return redirect(sd_url.strip(), 301)
+            # 302: stream URLs expire, so clients must not cache this redirect
+            return redirect(sd_url.strip(), 302)
         else:
             direct_stream_cache[stream_cache_key] = filtered_content
             _save_direct_stream_to_disk(youtube_id, filtered_content)
@@ -1696,7 +1624,7 @@ def direct(youtube_id, remote_addr):
         audio_cache_key = f"{stream_cache_key}:audio"
         cached_audio_url = direct_stream_cache.get(audio_cache_key)
         if cached_audio_url:
-            return redirect(cached_audio_url, 301)
+            return redirect(cached_audio_url, 302)
 
         command = [
             'yt-dlp',
@@ -1709,9 +1637,9 @@ def direct(youtube_id, remote_addr):
         Youtube().set_cookies(command)
         Youtube().set_language(command)
         Youtube().set_proxy(command)
-        audio_url = w.worker(command).output()
-        direct_stream_cache[audio_cache_key] = audio_url.strip()
-        return redirect(audio_url, 301)
+        audio_url = w.worker(command).output().strip()
+        direct_stream_cache[audio_cache_key] = audio_url
+        return redirect(audio_url, 302)
 
     return "Manifest URL not found or failed to redirect.", 404
 
@@ -1815,8 +1743,10 @@ def bridge(youtube_id):
     )
 
     response.headers['Accept-Ranges'] = 'bytes'
+    # No Content-Length: yt-dlp output size is only an estimate, and a seek
+    # starts from a time offset, not an exact byte. A wrong Content-Length
+    # makes players stop early or fail. The stream is sent chunked instead.
     if file_size:
-        response.headers['Content-Length'] = str(length)
         if range_header:
             response.status_code = 206
             response.headers['Content-Range'] = f'bytes {byte_start}-{byte_end}/{file_size}'
@@ -1825,26 +1755,32 @@ def bridge(youtube_id):
 
 def download(youtube_id):
     s_youtube_id = youtube_id.split('-audio')[0]
-    current_dir = os.getcwd()
+    video_url = f'https://www.youtube.com/watch?v={s_youtube_id}'
+    temp_dir = os.path.join(os.getcwd(), 'temp')
 
-    # Construyes la ruta hacia la carpeta 'temp' dentro del directorio actual
-    temp_dir = os.path.join(current_dir, 'temp')
+    format_selector = 'bestaudio' if '-audio' in youtube_id else 'bv*+ba/b'
+    command = [
+        'yt-dlp',
+        '-f', format_selector,
+        '-o', os.path.join(temp_dir, '%(title)s.%(ext)s'),
+        '--restrict-filenames',
+        '--no-warnings',
+        # Print the final file path after download (and merge/move)
+        '--no-simulate',
+        '--print', 'after_move:filepath',
+    ]
     if config["sponsorblock"]:
-        command = ['yt-dlp', '-f', 'bv*+ba+ba.2', '-o',  os.path.join(temp_dir, '%(title)s.%(ext)s'), '--sponsorblock-remove',  config['sponsorblock_cats'], '--restrict-filenames', s_youtube_id]
-    else:
-        command = ['yt-dlp', '-f', 'bv*+ba+ba.2', '-o',  os.path.join(temp_dir, '%(title)s.%(ext)s'), '--restrict-filenames', s_youtube_id]
+        command += ['--sponsorblock-remove', config['sponsorblock_cats']]
+    command.append(video_url)
     Youtube().set_cookies(command)
     Youtube().set_language(command)
     Youtube().set_proxy(command)
-    if '-audio' in youtube_id:
-        command[2] = 'bestaudio'
 
-    w.worker(command).call()
-    
-    filename_command = ['yt-dlp', '--print', 'filename', '--restrict-filenames', "{}".format(youtube_id)]
-    Youtube().set_cookies(filename_command)
-    Youtube().set_language(filename_command)
-    filename = w.worker(filename_command).output()
-    return send_file(
-        os.path.join(temp_dir, filename)
-    )
+    output = w.worker(command).output() or ""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    file_path = lines[-1] if lines else ""
+    if not file_path or not os.path.isfile(file_path):
+        l.log("youtube", f"Download failed for {youtube_id}")
+        return "Download failed.", 500
+
+    return send_file(file_path)

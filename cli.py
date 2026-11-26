@@ -32,7 +32,7 @@ def main(raw_args=None):
             method = method.split('.')[1]
         if method == "make_files_strm":
             method = "youtube"
-    except:
+    except Exception:
         method = None
 
     try:
@@ -42,7 +42,7 @@ def main(raw_args=None):
             params = ["direct"]
         if 'stream' in params:
             params = ["bridge"]
-    except:
+    except Exception:
         params = None
     # --
 

@@ -16,7 +16,7 @@ def image_to_video(image_path, output_video, duration=1):
             .output(output_video, vcodec='libx264', pix_fmt='yuv420p', movflags='faststart')  # configurar la salida
             .run(overwrite_output=True)  # ejecutar la operación
         )
-    except:
+    except Exception:
         print(
             'Error ffmpeg library not found'
         )

@@ -1,5 +1,3 @@
----
-version: "2.1"
 services:
   ytdlp2strm:
     image: fe80grau/ytdlp2strm

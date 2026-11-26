@@ -102,7 +102,7 @@ class Crunchyroll:
             process.stdin.write("0\n")
             process.stdin.flush()
             process.stdin.close()
-        except:
+        except Exception:
             pass
         
         # Leer salida con timeout de 30 segundos
@@ -550,7 +550,7 @@ def download(crunchyroll_id, return_file=True):
     # Formato: series_id_episode_id
     try:
         series_id, episode_id = crunchyroll_id.split('_', 1)
-    except:
+    except Exception:
         l.log("crunchyroll", f"Invalid crunchyroll_id format: {crunchyroll_id}")
         if return_file:
             abort(400)

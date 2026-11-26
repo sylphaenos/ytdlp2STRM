@@ -2,14 +2,19 @@ from __main__ import app
 from flask import request, render_template, session, send_from_directory, jsonify, Response
 from flask_socketio import SocketIO
 import json
+import hmac
 import logging
+import os
+import re
 import platform
 import subprocess
 from clases.worker import worker as w
 from ui.ui import Ui
 from version import __version__ as APP_VERSION
 _ui = Ui()
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading', manage_session=False)
+# No cors_allowed_origins="*": only pages from this same server may open the
+# socket. With "*", any website open in your browser could connect to it.
+socketio = SocketIO(app, async_mode='threading', manage_session=False)
 logging.getLogger('werkzeug').setLevel(logging.WARNING)
 
 # Rutas de administracion que permiten escribir codigo/config o ejecutar
@@ -35,20 +40,33 @@ def _get_web_credentials():
     return cfg.get('ytdlp2strm_web_username'), cfg.get('ytdlp2strm_web_password')
 
 
-@app.before_request
-def _require_admin_auth():
+def _safe_equals(a, b):
+    """Constant-time compare, so timing does not leak the password."""
+    return hmac.compare_digest(str(a).encode('utf-8'), str(b).encode('utf-8'))
+
+
+def _is_authorized():
+    """True if no credentials are configured, or the request has valid ones."""
     user, pwd = _get_web_credentials()
     # Sin credenciales configuradas -> se mantiene el comportamiento actual.
     if not user or not pwd:
-        return None
+        return True
+    auth = request.authorization
+    return bool(
+        auth
+        and _safe_equals(auth.username or '', user)
+        and _safe_equals(auth.password or '', pwd)
+    )
 
+
+@app.before_request
+def _require_admin_auth():
     path = request.path
     is_protected = path == '/' or any(path.startswith(p) for p in _PROTECTED_PREFIXES)
     if not is_protected:
         return None
 
-    auth = request.authorization
-    if auth and auth.username == user and auth.password == pwd:
+    if _is_authorized():
         return None
 
     return Response(
@@ -100,6 +118,26 @@ def general_settings():
         request=request.method
     )
 
+# Lines allowed in config/plugins.py. This file is imported as Python code,
+# so free text here would let anyone with access run code on the server.
+_PLUGIN_LINE_RE = re.compile(
+    r'^\s*(#\s*)?(import experiments\.experiments'
+    r'|from plugins\.([A-Za-z0-9_]+) import ([A-Za-z0-9_]+))\s*$'
+)
+
+
+def _is_valid_plugin_line(line):
+    if not line.strip():
+        return True
+    match = _PLUGIN_LINE_RE.match(line)
+    if not match:
+        return False
+    module, name = match.group(3), match.group(4)
+    if module is None:
+        return True  # import experiments.experiments
+    return module == name and os.path.isdir(os.path.join('plugins', module))
+
+
 # Ruta para la edición de plugins
 @app.route('/plugins', methods=['GET', 'POST'])
 def plugin_py_settings():
@@ -107,6 +145,14 @@ def plugin_py_settings():
     if request.method == 'POST':
         # Obtener el código de plugins desde el formulario
         plugin_code = request.form.getlist('plugin_field')
+        invalid = [line for line in plugin_code if not _is_valid_plugin_line(line)]
+        if invalid:
+            return Response(
+                'Invalid plugin line(s). Only "from plugins.<name> import <name>" '
+                '(optionally commented with #) is allowed:\n' + '\n'.join(invalid),
+                400,
+                mimetype='text/plain'
+            )
         # Guardar el código en el archivo de plugins
         _ui.plugins_py = '\n'.join(plugin_code)
         
@@ -250,7 +296,11 @@ def view_log():
         return jsonify({'status': 'error', 'message': str(e)})
 
 @socketio.on('connect')
-def handle_connect():
+def handle_connect(auth=None):
+    # The socket path (/socket.io) is not covered by before_request auth.
+    # Returning False rejects the connection.
+    if not _is_authorized():
+        return False
     # Enviar el historial del CLI al cliente que se acaba de conectar
     from ui.ui import Ui
     for line in Ui.cli_history:
@@ -260,6 +310,8 @@ def handle_connect():
 
 @socketio.on('execute_command')
 def handle_command(command):
+    if not _is_authorized():
+        return
     _ui.handle_command(command)
 
 # Ruta para reiniciar el servicio ytdlp2STRM

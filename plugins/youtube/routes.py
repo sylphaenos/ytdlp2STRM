@@ -14,33 +14,33 @@ def youtube_direct(youtube_id):
         response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
         response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Type'
         return response
-    if not is_valid_media_id(youtube_id):
+    if not is_valid_media_id(youtube_id, allow_leading_dash=True):
         return "Invalid id", 400
     return direct(youtube_id, request.remote_addr)
     
 #Redirect to best pre-merget format youtube url
 @app.route("/youtube/bridge/<youtube_id>")
 def youtube_bridge(youtube_id):
-    if not is_valid_media_id(youtube_id):
+    if not is_valid_media_id(youtube_id, allow_leading_dash=True):
         return "Invalid id", 400
     return bridge(youtube_id)
 
 #Keep URL from v0 version
 @app.route("/youtube/redirect/<youtube_id>")
 def youtube_redirect(youtube_id):
-    if not is_valid_media_id(youtube_id):
+    if not is_valid_media_id(youtube_id, allow_leading_dash=True):
         return "Invalid id", 400
     return direct(youtube_id, request.remote_addr)
 
 @app.route("/youtube/subtitles/<youtube_id>.vtt")
 def youtube_subtitles(youtube_id):
-    if not is_valid_media_id(youtube_id):
+    if not is_valid_media_id(youtube_id, allow_leading_dash=True):
         return "Invalid id", 400
     return subtitles(youtube_id)
 
 #Download video and semd data throught http (serve video duration info, disk usage **clean_old_videos fucntion save your money)
 @app.route("/youtube/download/<youtube_id>")
 def youtube_download(youtube_id):
-    if not is_valid_media_id(youtube_id):
+    if not is_valid_media_id(youtube_id, allow_leading_dash=True):
         return "Invalid id", 400
     return download(youtube_id)

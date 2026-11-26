@@ -165,14 +165,20 @@ def is_telegram_video_downloader(puerto):
 
 def telegram_video_downloader():
     # Este es el comando que deseas ejecutar
-    command = f'telegram-video-downloader --api_id {api_id} --api_hash {api_hash} --session_file "{session_file}"'
+    # Argument list without a shell, so config values are never read by a shell
+    command = [
+        'telegram-video-downloader',
+        '--api_id', str(api_id),
+        '--api_hash', str(api_hash),
+        '--session_file', str(session_file),
+    ]
     # Usamos subprocess para ejecutar el comando
     try:
-        process = subprocess.run(command, shell=True)
+        process = subprocess.run(command)
     finally:
         try:
             process.kill()
-        except:
+        except Exception:
             pass
 
 if not is_telegram_video_downloader(5151):

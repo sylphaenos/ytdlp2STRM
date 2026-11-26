@@ -126,15 +126,10 @@
         <div class="flex items-center gap-2 md:gap-4">
           <button id="restart-service-btn"
             class="text-xs md:text-sm px-2 md:px-4 py-1.5 md:py-2 rounded-md bg-red-600 hover:bg-red-700 text-white font-medium transition-colors flex items-center gap-2"
-            title="Reiniciar servicio ytdlp2STRM">
+            title="Restart ytdlp2STRM">
             <span class="material-symbols-outlined text-sm md:text-base">restart_alt</span>
-            <span class="hidden sm:inline">Reiniciar Servicio</span>
+            <span class="hidden sm:inline">Restart</span>
           </button>
-          <a href="https://www.buymeacoffee.com/fe80grau" target="_blank"
-            class="text-xs md:text-sm px-2 md:px-4 py-1.5 md:py-2 rounded-md bg-yellow-400 hover:bg-yellow-500 text-gray-900 font-medium transition-colors">
-            <span class="hidden sm:inline">☕ Buy me a coffee</span>
-            <span class="sm:hidden">☕</span>
-          </a>
         </div>
       </header>
       <div class="flex-1 p-4 md:p-8 overflow-y-auto custom-scrollbar">
@@ -259,21 +254,20 @@
   <div id="restart-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
     <div class="bg-white dark:bg-gray-900 rounded-lg shadow-xl max-w-md w-full p-6 border border-gray-200 dark:border-gray-800">
       <div class="flex items-center justify-between mb-4">
-        <h3 id="modal-title" class="text-lg font-semibold text-gray-900 dark:text-white">Reiniciar Servicio</h3>
+        <h3 id="modal-title" class="text-lg font-semibold text-gray-900 dark:text-white">Restart</h3>
         <button id="modal-close" class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200">
           <span class="material-symbols-outlined">close</span>
         </button>
       </div>
       <div id="modal-content" class="mb-6">
-        <p class="text-gray-700 dark:text-gray-300">¿Estás seguro de que quieres reiniciar el servicio ytdlp2STRM?</p>
-        <p class="text-sm text-gray-500 dark:text-gray-400 mt-2">Esto detendrá y reiniciará el servicio.</p>
+        <p class="text-gray-700 dark:text-gray-300">Are you sure you want to restart ytdlp2STRM?</p>
       </div>
       <div id="modal-actions" class="flex gap-3 justify-end">
         <button id="modal-cancel" class="px-4 py-2 rounded-md bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
           Cancelar
         </button>
         <button id="modal-confirm" class="px-4 py-2 rounded-md bg-red-600 hover:bg-red-700 text-white transition-colors">
-          Reiniciar
+          Restart
         </button>
       </div>
     </div>
@@ -323,13 +317,13 @@
     }
     
     function showErrorModal(message, os) {
-      modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined text-red-600">error</span>Error al Reiniciar</span>';
+      modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined text-red-600">error</span>Restart Error</span>';
       modalContent.innerHTML = `
         <div class="space-y-3">
-          <p class="text-gray-700 dark:text-gray-300">No se pudo reiniciar el servicio:</p>
+          <p class="text-gray-700 dark:text-gray-300">Unable to restart:</p>
           <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3">
             <p class="text-sm text-red-800 dark:text-red-300">${message}</p>
-            ${os ? `<p class="text-sm text-red-700 dark:text-red-400 mt-2"><strong>Sistema:</strong> ${os}</p>` : ''}
+            ${os ? `<p class="text-sm text-red-700 dark:text-red-400 mt-2"><strong>System:</strong> ${os}</p>` : ''}
           </div>
         </div>
       `;
@@ -354,17 +348,16 @@
     
     restartBtn.addEventListener('click', function() {
       // Reset modal to confirmation state
-      modalTitle.textContent = 'Reiniciar Servicio';
+      modalTitle.textContent = 'Restart';
       modalContent.innerHTML = `
-        <p class="text-gray-700 dark:text-gray-300">¿Estás seguro de que quieres reiniciar el servicio ytdlp2STRM?</p>
-        <p class="text-sm text-gray-500 dark:text-gray-400 mt-2">Esto detendrá y reiniciará el servicio.</p>
+        <p class="text-gray-700 dark:text-gray-300">Are you sure you want to restart ytdlp2STRM?</p>
       `;
       modalActions.innerHTML = `
         <button id="modal-cancel-new" class="px-4 py-2 rounded-md bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
           Cancelar
         </button>
         <button id="modal-confirm-new" class="px-4 py-2 rounded-md bg-red-600 hover:bg-red-700 text-white transition-colors">
-          Reiniciar
+          Restart
         </button>
       `;
       

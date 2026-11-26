@@ -3,7 +3,10 @@ from utils.sanitize import sanitize
 import os
 import requests
 import re
-from utils.episode_numbering import format_episode_title
+from utils.episode_numbering import (
+    format_episode_title,
+    extract_episode_number
+)
 import time
 import sys
 from datetime import datetime
@@ -66,7 +69,7 @@ class Twitch:
         l.log("twitch", "Getting direct stream (live)")
         command = [
             'yt-dlp', 
-            '--print', '"%(id)s;%(title)s;%(description)s;%(thumbnail)s;%(upload_date)s"', 
+            '--print', '"%(id)s;%(title)s;%(description)s;%(thumbnail)s;%(upload_date)s;%(duration)s"',
             '--ignore-errors',
             '--no-warnings',
             '{}'.format(
@@ -171,7 +174,7 @@ class Twitch:
                 '320x180',
                 '1920x1080'
             )
-        except:
+        except Exception:
             log_text = ("No poster detected")
             l.log("twitch", log_text)
         
@@ -198,7 +201,7 @@ class Twitch:
         l.log("twitch", f"Getting videos for channel")
         command = [
             'yt-dlp', 
-            '--print', '"%(id)s;%(title)s;%(description)s;%(thumbnail)s;%(upload_date)s"', 
+            '--print', '"%(id)s;%(title)s;%(description)s;%(thumbnail)s;%(upload_date)s;%(duration)s"',
             '--dateafter', "today-{}days".format(days_after),
             '--playlist-start', '1', 
             '--playlist-end', videos_limit, 
@@ -249,18 +252,18 @@ else:
 try:
     cookies = config["cookies"]
     cookie_value = config["cookie_value"]
-except:
+except Exception:
     cookies = ''
     cookie_value = ''
 
 try:
     episode_format = config["episode_format"]
-except:
+except Exception:
     episode_format = 'sequential'
 
 try:
     video_quality = str(config["video_quality"]).strip().lower()
-except:
+except Exception:
     video_quality = "best"
 
 def get_video_quality_height():
@@ -303,8 +306,8 @@ def parse_twitch_metadata_line(line, twitch_channel, source):
 
     line = line.replace('"', '')
     parts = line.rstrip().split(';')
-    if len(parts) < 5:
-        l.log("twitch", f"Skipping malformed {source} metadata for {twitch_channel}: expected 5 fields, got {len(parts)}")
+    if len(parts) < 6:
+        l.log("twitch", f"Skipping malformed {source} metadata for {twitch_channel}: expected 6 fields, got {len(parts)}")
         return None
 
     try:
@@ -317,13 +320,24 @@ def parse_twitch_metadata_line(line, twitch_channel, source):
     if description == "NA":
         description = ""
 
+    duration = parts[5]
+
+    try:
+        duration_seconds = int(float(duration)) if duration and duration != "NA" else None
+    except (ValueError, TypeError):
+        duration_seconds = None
+
+    runtime = str(round(duration_seconds / 60)) if duration_seconds else ""
+
     return {
         "video_id": parts[0],
         "video_name": parts[1],
         "description": description,
         "thumbnail": parts[3],
         "upload_date": date.strftime('%Y-%m-%d'),
-        "year": date.year
+        "year": date.year,
+        "duration_seconds": duration_seconds or "",
+        "runtime": runtime
     }
 
 ## -- MANDATORY TO_STRM FUNCTION 
@@ -406,15 +420,10 @@ def to_strm(method):
                     thumbnail = metadata["thumbnail"]
                     try:
                         video_name.pop(3)
-                    except:
+                    except Exception:
                         pass
 
-                    video_name = "{} [{}]".format(
-                        ' '.join(
-                            video_name
-                        ),
-                        video_id
-                    )
+                    video_name = ' '.join(video_name)
 
                     file_content = "http://{}:{}/{}/{}/{}".format(
                         ytdlp2strm_config['ytdlp2strm_host'], 
@@ -452,11 +461,20 @@ def to_strm(method):
                                 )
                             ),
                             "title" : sanitize(f'!000-live-{video_name}'),
-                            "upload_date" : "",
-                            "year" : "",
+                            "originaltitle": metadata["video_name"],
+                            "upload_date": metadata["upload_date"],
+                            "year": metadata["year"],
+                            "aired": metadata["upload_date"],
+                            "dateadded": metadata["upload_date"],
+                            "studio": "Twitch",
+                            "channel": twitch_channel,
+                            "uniqueid": video_id,
+                            "uniqueid_type": "twitch",
+                            "duration_seconds": metadata["duration_seconds"],
+                            "runtime": metadata["runtime"],
                             "plot" : description.replace('\n', ' <br/>\n '),
-                            "season" : "1",
-                            "episode" : "",
+                            "season" : str(metadata["year"]),
+                            "episode" : "1",
                             "preview" : thumbnail
                         }
                     ).make_nfo()
@@ -468,7 +486,7 @@ def to_strm(method):
                     os.remove( file_path )
                     os.remove( file_path.replace('.strm','.nfo'))
                     os.remove( file_path.replace('.strm','.png'))
-                except:
+                except Exception:
                     pass
         ## -- END
 
@@ -485,19 +503,17 @@ def to_strm(method):
                     thumbnail = metadata["thumbnail"]
                     upload_date = metadata["upload_date"]
                     year = metadata["year"]
+                    duration_seconds = metadata["duration_seconds"]
+                    runtime = metadata["runtime"]
                     try:
                         video_name.pop(3)
-                    except:
+                    except Exception:
                         pass
 
                     video_name = ' '.join(
                         video_name
                     )
                     video_name = re.sub(r'\d{4}-\d{2}-\d{2} \d{4}', '', video_name).strip()
-                    video_name = "{} [{}]".format(
-                        video_name,
-                        video_id
-                    )
 
                     file_content = "http://{}:{}/{}/{}/{}".format(
                         ytdlp2strm_config['ytdlp2strm_host'], 
@@ -521,9 +537,21 @@ def to_strm(method):
                     folder_full_path = "{}/{}/{}".format(media_folder, channel_folder, season_folder)
                     
                     # Format title with episode number
-                    use_mmdd = (episode_format.lower() == 'mmdd')
-                    formatted_title = format_episode_title(video_name, folder_full_path, upload_date, use_mmdd)
+                    format_type = episode_format.lower()
+
+                    use_mmdd = format_type == 'mmdd'
+                    use_yyyymmdd = format_type == 'yyyymmdd'
+
+                    formatted_title = format_episode_title(
+                        video_name,
+                        folder_full_path,
+                        upload_date,
+                        use_mmdd=use_mmdd,
+                        use_yyyymmdd=use_yyyymmdd
+                    )
                     
+                    episode_number = extract_episode_number(formatted_title)
+
                     file_path = "{}/{}/{}/{}.{}".format(
                         media_folder,
                         channel_folder,
@@ -567,12 +595,21 @@ def to_strm(method):
                         ),
                         {
                             "item_name" : sanitize(formatted_title),
-                            "title" : sanitize(formatted_title),
+                            "title": sanitize(metadata["video_name"]),
                             "upload_date" : upload_date,
                             "year" : year,
+                            "originaltitle": metadata["video_name"],
+                            "aired": upload_date,
+                            "dateadded": upload_date,
+                            "studio": "Twitch",
+                            "channel": twitch_channel,
+                            "uniqueid": video_id,
+                            "uniqueid_type": "twitch",
+                            "duration_seconds": duration_seconds,
+                            "runtime": runtime,
                             "plot" : description.replace('\n', ' <br/>\n '),
-                            "season" : "1",
-                            "episode" : "",
+                            "season" : str(year),
+                            "episode" : episode_number,
                             "preview" : thumbnail
                         }
                     ).make_nfo()
@@ -639,8 +676,35 @@ def direct(twitch_id, remote_addr):
             set_cookies_to_command(command_live)
             twitch_url = w.worker(command_live).output()
 
-    twitch_url = twitch_url.strip()
-    return redirect(twitch_url, code=301)
+    # yt-dlp may print more than one line; use the first URL
+    urls = [line.strip() for line in (twitch_url or "").splitlines() if line.strip().startswith('http')]
+    if not urls:
+        l.log("twitch", f"No stream URL found for {twitch_id}")
+        return "Stream not found.", 404
+
+    return _make_hls_master_response(urls[0])
+
+
+def _make_hls_master_response(media_playlist_url):
+    """Serve a small HLS master playlist that points to the Twitch playlist.
+
+    A redirect does not work with newer FFmpeg (used by Jellyfin): FFmpeg
+    only accepts HLS when the URL it was given ends in .m3u8, or the
+    response has an HLS mime type. Our /twitch/direct/<id> URL has no .m3u8
+    extension, so we answer with the correct mime type ourselves. FFmpeg then
+    loads the Twitch playlist directly (also live playlist refreshes).
+    """
+    body = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=8000000\n"
+        f"{media_playlist_url}\n"
+    )
+    response = Response(body, mimetype='application/vnd.apple.mpegurl')
+    response.headers['Content-Disposition'] = 'inline; filename="index.m3u8"'
+    # Twitch URLs expire, so clients must not cache this playlist
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    return response
 
 def bridge(twitch_id):
     channel = twitch_id.split("@")[0]

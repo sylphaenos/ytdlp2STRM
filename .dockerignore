@@ -1,0 +1,8 @@
+.git
+.github
+__pycache__
+*.pyc
+*.log
+*.tmp-Frag*
+temp/*
+!temp/__init__.py

@@ -73,7 +73,7 @@ class tv3cat:
                     seasons_info = temp_data['items']
                     try:
                         final_season_number = int(seasons_info.split('_')[-1])
-                    except:
+                    except Exception:
                         final_season_number = 1
 
                     seasons = [f'PUTEMP_{i}' for i in range(1, final_season_number + 1)]
@@ -132,7 +132,7 @@ class tv3cat:
             for item in items:
                 try:
                     temporada = item.get('temporades',[])[0].get('id').split('_')[1]
-                except:
+                except Exception:
                     temporada = 1
                 
                 video_id = item.get('id')

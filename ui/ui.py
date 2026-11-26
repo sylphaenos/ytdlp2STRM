@@ -78,7 +78,7 @@ class Ui:
                     channels = c.config(
                         config['channels_list_file']
                     ).get_channels()
-                except:
+                except Exception:
                     # Si no se puede cargar la config, usar valores por defecto
                     config = {}
                     channels = None
@@ -204,23 +204,24 @@ class Ui:
         Ui.is_running = True
         emit('execution_started', {}, broadcast=True)
 
-        # Tokenizar respetando el SO (evita que shlex en modo posix rompa
-        # rutas con barras invertidas en Windows).
-        parts = shlex.split(command, posix=(os.name != 'nt'))
-
-        # Fix #106: la UI envia "python cli.py ..." pero en muchos Linux
-        # solo existe "python3". Usamos el interprete que esta corriendo
-        # para que funcione en cualquier SO.
-        if parts and parts[0] in ('python', 'python3', 'py'):
-            parts[0] = sys.executable
-
-        # Asegurarse de que el comando se ejecuta sin buffering
-        if '-u' not in parts and len(parts) > 1:
-            parts.insert(1, '-u')
-
-        secure_command = parts
         try :
-            if len(secure_command) > 2 and secure_command[2] == 'cli.py':
+            # Tokenizar respetando el SO (evita que shlex en modo posix rompa
+            # rutas con barras invertidas en Windows).
+            parts = shlex.split(str(command), posix=(os.name != 'nt'))
+
+            # Only accept "python [-u] cli.py <args>". The program that runs is
+            # always this Python interpreter with cli.py, built here on the
+            # server. Fix #106: "python" may not exist on Linux, so use
+            # sys.executable.
+            secure_command = None
+            if parts and parts[0] in ('python', 'python3', 'py'):
+                rest = parts[1:]
+                if rest and rest[0] == '-u':
+                    rest = rest[1:]
+                if rest and rest[0] == 'cli.py':
+                    secure_command = [sys.executable, '-u', 'cli.py'] + rest[1:]
+
+            if secure_command:
 
                 # Iniciar el proceso
                 process = Popen(secure_command, stdout=PIPE, stderr=PIPE, text=True, encoding='utf-8')
@@ -250,7 +251,7 @@ class Ui:
                 self.handle_output('only python cli.py command can be executed from here.')
                 Ui.is_running = False
                 emit('command_completed', {'data': 'Comando completado'}, broadcast=True)
-        except:
+        except Exception:
             self.handle_output('only python cli.py command can be executed from here.')
             Ui.is_running = False
             emit('command_completed', {'data': 'Comando completado'}, broadcast=True)
