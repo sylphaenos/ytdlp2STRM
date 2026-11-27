@@ -8,6 +8,9 @@ import io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
 
 class log:
+    @staticmethod
+    def log(author, text):
+        log(author, text)
     def __init__(self, author, text):
         now = datetime.datetime.now()
         text = text.strip()

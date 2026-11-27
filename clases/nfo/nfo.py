@@ -49,11 +49,12 @@ class nfo:
             "runtime": "",
             "duration_seconds": "",
             "originaltitle": "",
+            "sorttitle": "",
             "aired": "",
             "dateadded": "",
             "studio": "",
             "uniqueid": "",
-            "uniqueid_type": "twitch",
+            "uniqueid_type": "",
             "genre": "",
             "status": "",
             "channel": "",
@@ -66,19 +67,38 @@ class nfo:
             "poster": "",
             "landscape": "",
             "title": "",
+            "video_codec": "",
+            "audio_codec": "",
+            "streamdetails": "",
         }
 
         nfo_data = {**defaults, **self.nfo_data}
+        nfo_data["streamdetails"] = self.build_streamdetails(nfo_data)
 
         # Escape normal XML fields.
         for key, value in nfo_data.items():
-            if key != "plot":
+            if key not in ("plot", "streamdetails"):
                 nfo_data[key] = self.xml_escape(value)
 
         # CDATA must not be XML-escaped.
         nfo_data["plot"] = self.cdata_escape(
             self.nfo_data.get("plot", "")
         )
+
+        self.download_images(nfo_filename)
+
+        if self.nfo_type == "episode":
+            preview_filename = f"{self.nfo_data['item_name']}.png"
+            preview_path = os.path.join(self.nfo_path, preview_filename)
+
+            if os.path.isfile(preview_path):
+                nfo_data["preview"] = ""
+            else:
+                preview = nfo_data.get("preview", "")
+                nfo_data["preview"] = (
+                    f'<thumb aspect="thumb" preview="{preview}">{preview}</thumb>'
+                    if preview else ""
+                )
 
         nfo_content = template.format(**nfo_data)
 
@@ -87,7 +107,52 @@ class nfo:
             nfo_content
         )
 
-        self.download_images(nfo_filename)
+    def build_streamdetails(self, data):
+        streams = []
+
+        # Video stream
+        video_fields = {
+            "durationinseconds": "duration_seconds",
+            "codec": "video_codec",
+        }
+
+        video_tags = []
+
+        for tag, key in video_fields.items():
+            value = data.get(key, "")
+            if value not in ("", None):
+                video_tags.append(f"<{tag}>{value}</{tag}>")
+
+        if video_tags:
+            streams.append(
+                "<video>\n"
+                + "\n".join(video_tags)
+                + "\n</video>"
+            )
+
+        # Audio stream
+        audio_fields = {
+            "codec": "audio_codec",
+        }
+
+        audio_tags = []
+
+        for tag, key in audio_fields.items():
+            value = data.get(key, "")
+            if value not in ("", None):
+                audio_tags.append(f"<{tag}>{value}</{tag}>")
+
+        if audio_tags:
+            streams.append(
+                "<audio>\n"
+                + "\n".join(audio_tags)
+                + "\n</audio>"
+            )
+
+        if not streams:
+            return ""
+
+        return "\n".join(streams)
 
     def download_images(self, nfo_filename):
         try:
@@ -153,6 +218,7 @@ class nfo:
     tvshow_template = """<?xml version="1.0" encoding="UTF-8"?>
 <tvshow>
     <title>{title}</title>
+    <sorttitle>{sorttitle}</sorttitle>
     <originaltitle>{originaltitle}</originaltitle>
     <plot><![CDATA[{plot}]]></plot>
     <thumb aspect="landscape" preview="{landscape}">{landscape}</thumb>
@@ -160,13 +226,14 @@ class nfo:
     <studio>{studio}</studio>
     <status>{status}</status>
     <genre>{genre}</genre>
-    <uniqueid type="twitch_channel" default="true">{uniqueid}</uniqueid>
+    <uniqueid type="{uniqueid_type}" default="true">{uniqueid}</uniqueid>
 </tvshow>
 """
 
     movie_template = """<?xml version="1.0" encoding="UTF-8"?>
 <movie>
     <title>{title}</title>
+    <sorttitle>{sorttitle}</sorttitle>
     <originaltitle>{originaltitle}</originaltitle>
     <plot><![CDATA[{plot}]]></plot>
     <releasedate>{upload_date}</releasedate>
@@ -180,6 +247,7 @@ class nfo:
     episode_template = """<?xml version="1.0" encoding="UTF-8"?>
 <episodedetails>
     <title>{title}</title>
+    <sorttitle>{sorttitle}</sorttitle>
     <originaltitle>{originaltitle}</originaltitle>
     <plot><![CDATA[{plot}]]></plot>
 
@@ -197,13 +265,11 @@ class nfo:
 
     <runtime>{runtime}</runtime>
 
-    <thumb aspect="thumb" preview="{preview}">{preview}</thumb>
+    {preview}
 
     <fileinfo>
         <streamdetails>
-            <video>
-                <durationinseconds>{duration_seconds}</durationinseconds>
-            </video>
+            {streamdetails}
         </streamdetails>
     </fileinfo>
 </episodedetails>

@@ -1,5 +1,5 @@
 from __main__ import app
-from plugins.youtube.youtube import direct, bridge, download, subtitles
+from plugins.youtube.youtube import direct, bridge, download
 from flask import request, Response  # Importa request y Response desde Flask
 from utils.validate_id import is_valid_media_id
 
@@ -31,12 +31,6 @@ def youtube_redirect(youtube_id):
     if not is_valid_media_id(youtube_id, allow_leading_dash=True):
         return "Invalid id", 400
     return direct(youtube_id, request.remote_addr)
-
-@app.route("/youtube/subtitles/<youtube_id>.vtt")
-def youtube_subtitles(youtube_id):
-    if not is_valid_media_id(youtube_id, allow_leading_dash=True):
-        return "Invalid id", 400
-    return subtitles(youtube_id)
 
 #Download video and semd data throught http (serve video duration info, disk usage **clean_old_videos fucntion save your money)
 @app.route("/youtube/download/<youtube_id>")
