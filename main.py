@@ -49,10 +49,10 @@ if __name__ == "__main__":
 
     # 127.0.0.1 keeps the UI off the network. In Docker, listen on all addresses:
     # Docker's port mapping decides who can connect.
-    host = ytdlp2strm_config.get('ytdlp2strm_host', '0.0.0.0')
+    host = ytdlp2strm_config.get('ytdlp2strm_host', '127.0.0.1')
     if os.environ.get('AM_I_IN_A_DOCKER_CONTAINER'):
         host = '0.0.0.0'
-    Thread(target=run_flask_app, args=(ytdlp2strm_config['ytdlp2strm_port'], host), daemon=True).start()
+    Thread(target=run_flask_app, args=(int(ytdlp2strm_config['ytdlp2strm_port']), host), daemon=True).start()
     l.log("main", " * Flask thread started")
 
     # Keep the main thread alive. Restart the crons thread if it stops.

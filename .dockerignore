@@ -1,8 +1,29 @@
 .git
 .github
-__pycache__
-*.pyc
+.gitignore
+__pycache__/
+*.py[cod]
 *.log
 *.tmp-Frag*
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+# Keep the *.example.json files: they are copied when a setting file is missing
+config/**/config.json
+config/**/channel_list.json
+config/crons.json
+config/plugins.json
+config/polite_state.json
+# Docker home folder (see docker-compose.yml)
+home/
+*.swp
+.DS_Store
 temp/*
 !temp/__init__.py
+

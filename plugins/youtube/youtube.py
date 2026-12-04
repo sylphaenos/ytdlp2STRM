@@ -46,7 +46,7 @@ media_folder = config["strm_output_folder"]
 days_dateafter = str(config.get("days_dateafter", "10"))
 videos_limit = str(_config_int("videos_limit", 10))
 cookies = config.get("cookies", "cookies-from-browser")
-cookie_value = config.get("cookie_value", "chrome")
+cookie_value = config.get("cookie_value", "firefox")
 lang = config.get("lang", "en")
 episode_format = str(config.get("episode_format", "sequential")).lower()
 video_quality = str(config.get("video_quality", "best")).strip().lower()
@@ -54,7 +54,7 @@ sponsorblock = c.get_bool(config, "sponsorblock")
 sponsorblock_cats = config.get("sponsorblock_cats", "sponsor")
 direct_stream_cache_hours = min(_config_int("direct_stream_cache_hours", 4), 5)
 direct_stream_cache_seconds = max(1, direct_stream_cache_hours) * 3600
-direct_serve_media_playlist = c.get_bool(config, "direct_serve_media_playlist")
+direct_serve_media_playlist = c.get_bool(config, "direct_serve_media_playlist", True)
 proxy = c.get_bool(config, "proxy")
 proxy_url = config.get("proxy_url", "")
 # Stop reading a channel's video list at the first video that already has an STRM

@@ -1,23 +1,18 @@
+# Example. Copy it, then change the media path.
+# The image has only Python, FFmpeg and the requirements: the app itself is this folder, mounted at /app.
+# Set ytdlp2strm_public_url in config/config.json to the address Jellyfin uses to reach this host and port.
 services:
   ytdlp2strm:
-    image: fe80grau/ytdlp2strm
-    container_name: ytdlp2STRM
-    environment:
-      - AM_I_IN_A_DOCKER_CONTAINER=Yes
-      - DOCKER_PORT=5005
-    volumes:
-      - D:/dev/media:/media
-      - D:/dev/ytdlp2strm/yt_channel_list.json:/opt/ytdlp2STRM/plugins/youtube/channel_list.json
-      - D:/dev/ytdlp2strm/yt_config.json:/opt/ytdlp2STRM/plugins/youtube/config.json
-      - D:/dev/ytdlp2strm/twitch_channel_list.json:/opt/ytdlp2STRM/plugins/youtube/twitch_channel_list.json
-      - D:/dev/ytdlp2strm/twitch_config.json:/opt/ytdlp2STRM/plugins/youtube/twitch_config.json
-      - D:/dev/ytdlp2strm/config.json:/opt/ytdlp2STRM/config/config.json
-      - D:/dev/ytdlp2strm/crons.json:/opt/ytdlp2STRM/config/crons.json
-      - D:/dev/ytdlp2strm/ytdlp2strm.log:/opt/ytdlp2STRM/ytdlp2strm.log
+    build: .
+    container_name: ytdlp2strm
+    user: ${PUID:-1000}:${PGID:-1000}  # owner of this folder and the media folder
     ports:
-      - 5005:5000
-    restart: always
-
-volumes:
-  ytdlp2strm-data:
-
+      - "5000:5000"                      # host:container. Container side = ytdlp2strm_port
+    volumes:
+      - .:/app                           # the app, with its settings in ./config
+      - ./home:/home/ytdlp2strm          # yt-dlp cache, kept between restarts
+      - /path/to/media:/media            # where the .strm files are made
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true

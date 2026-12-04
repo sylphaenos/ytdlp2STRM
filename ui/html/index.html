@@ -124,7 +124,7 @@
           <h2 class="text-lg md:text-2xl font-bold text-gray-900 dark:text-white">Dashboard</h2>
         </div>
         <div class="flex items-center gap-2 md:gap-4">
-          <button id="restart-service-btn"
+          <button id="restart-service-btn"{% if in_docker %} style="display: none"{% endif %}
             class="text-xs md:text-sm px-2 md:px-4 py-1.5 md:py-2 rounded-md bg-red-600 hover:bg-red-700 text-white font-medium transition-colors flex items-center gap-2"
             title="Restart ytdlp2STRM">
             <span class="material-symbols-outlined text-sm md:text-base">restart_alt</span>

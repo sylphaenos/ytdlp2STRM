@@ -9,10 +9,20 @@ __pycache__/
 *.m4a
 *.session
 *.log
-log_cleanup\.txt
-channel_list.json
-config.json
-crons.json
+
+# Your own settings (only the *.example.json files are shared)
+.env
+cookies*.txt
+config/**/config.json
+config/**/channel_list.json
+config/crons.json
+config/plugins.json
+config/polite_state.json
+# Docker home folder (see docker-compose.yml)
+home/
+
 downloaded_files/*
 temp/*
 *.tmp-Frag*
+
+chapter_images/

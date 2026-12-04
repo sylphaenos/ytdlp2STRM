@@ -1,4 +1,4 @@
 [
-    {"every" : "hours", "qty" : "1", "at" : "", "timezone": "", "do" : ["--media", "twitch", "--params", "direct"]},
-    {"every" : "hours", "qty" : "4", "at" : "", "timezone": "", "do" : ["--media", "youtube", "--params", "direct"]}
+    {"every" : "hours", "qty" : 1, "at" : "", "timezone": "", "do" : ["--media", "twitch", "--params", "direct"]},
+    {"every" : "hours", "qty" : 4, "at" : "", "timezone": "", "do" : ["--media", "youtube", "--params", "direct"]}
 ]

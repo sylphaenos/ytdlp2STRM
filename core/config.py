@@ -21,11 +21,11 @@ def plugin_config_file(name):
 
 
 def server_url(general_config):
-    """Address of this server, used inside .strm files. In Docker the port is DOCKER_PORT."""
-    port = general_config['ytdlp2strm_port']
-    if os.environ.get('AM_I_IN_A_DOCKER_CONTAINER'):
-        port = os.environ.get('DOCKER_PORT', port)
-    return f"http://{general_config['ytdlp2strm_host']}:{port}"
+    """Address of this server as Jellyfin/Emby reach it. It is written into every .strm file."""
+    url = str(general_config.get('ytdlp2strm_public_url', '')).strip().rstrip('/')
+    if not url:
+        raise ValueError('Set ytdlp2strm_public_url in config/config.json, for example "http://192.168.1.10:5000"')
+    return url
 
 
 def get_bool(config, key, default=False):

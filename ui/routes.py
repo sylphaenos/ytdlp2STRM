@@ -3,6 +3,7 @@ from flask import request, render_template, jsonify, Response, abort
 from flask_socketio import SocketIO
 import hmac
 import logging
+import os
 import threading
 import time
 import subprocess
@@ -14,6 +15,8 @@ _ui = Ui()
 # No cors_allowed_origins="*": only pages from this server may open the socket.
 # With "*", any website open in your browser could connect to it.
 socketio = SocketIO(app, async_mode='threading', manage_session=False)
+# The Restart button uses systemd. A container has no systemd and no sudo, so it is hidden there.
+IN_DOCKER = bool(os.environ.get('AM_I_IN_A_DOCKER_CONTAINER'))
 logging.getLogger('werkzeug').setLevel(logging.WARNING)
 
 # Admin pages need Basic auth, but only when ytdlp2strm_web_username and
@@ -74,7 +77,7 @@ def _require_admin_auth():
 @app.context_processor
 def inject_app_version():
     """Make `app_version` available in every Jinja template."""
-    return {'app_version': APP_VERSION}
+    return {'app_version': APP_VERSION, 'in_docker': IN_DOCKER}
 
 # Home page
 @app.route('/')
@@ -90,12 +93,22 @@ def index():
         next_executions=next_executions
     )
 
+def _typed_value(key, value, current):
+    """A form value with the type of the value in the file (true/false, number or text)."""
+    if isinstance(current, bool):
+        return value.strip().lower() == 'true'
+    if isinstance(current, (int, float)):
+        try:
+            number = float(value)
+        except ValueError:
+            abort(400, f'{key} must be a number')
+        return int(number) if isinstance(current, int) and number.is_integer() else number
+    return value
+
+
 def _typed_form(form, current):
-    """Form values as a dict. Settings that are true/false in the file stay true/false."""
-    return {
-        key: value.strip().lower() == 'true' if isinstance(current.get(key), bool) else value
-        for key, value in form.items()
-    }
+    """Form values as a dict, with the same types as in the file."""
+    return {key: _typed_value(key, value, current.get(key)) for key, value in form.items()}
 
 
 # General settings (config/config.json)
@@ -141,7 +154,7 @@ def crons_settings():
             request.form.getlist('param[]'),
         )
         _ui.crons = [
-            {'every': every, 'qty': qty, 'at': at, 'timezone': timezone,
+            {'every': every, 'qty': int(qty) if qty.strip().isdigit() else qty, 'at': at, 'timezone': timezone,
              'do': ['--media', plugin_name, '--params', param]}
             for every, qty, at, timezone, plugin_name, param in rows
         ]
@@ -232,9 +245,12 @@ def handle_command(command):
         return
     _ui.handle_command(command)
 
-# Restart the systemd service (Linux). In Docker, restart the container instead.
+# Restart the systemd service (Linux). Not available in Docker.
 @app.route('/restart_service', methods=['POST'])
 def restart_service():
+    if IN_DOCKER:
+        return jsonify({'success': False, 'message': 'In Docker, restart the container instead.'})
+
     def run_restart():
         # Short wait so the JSON answer reaches the browser first
         time.sleep(2)
