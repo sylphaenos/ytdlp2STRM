@@ -1,0 +1,21 @@
+{
+    "strm_output_folder": "/media/Youtube",
+    "channels_list_file": "./config/youtube/channel_list.json",
+    "days_dateafter": "10",
+    "channel_delay_min": 10,
+    "channel_delay_max": 60,
+    "videos_limit": "10",
+    "sponsorblock": false,
+    "sponsorblock_cats": "sponsor",
+    "cookies": "cookies-from-browser",
+    "cookie_value": "firefox",
+    "lang": "en",
+    "episode_format": "sequential",
+    "video_quality": "best",
+    "direct_stream_cache_hours": "4",
+    "direct_serve_media_playlist": true,
+    "jellyfin_integration": false,
+    "jellyfin_base_url": "http://localhost:8096",
+    "jellyfin_api_key": "",
+    "jellyfin_library_name": "Youtube"
+}

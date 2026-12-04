@@ -1,11 +1,13 @@
 from flask import stream_with_context, Response
 from utils.sanitize import sanitize
-from utils.ytdlp_common import format_selector, find_strm_path_for_video_id, read_strm_texts
+from utils.ytdlp_common import format_selector, find_strm_path_for_video_id, video_id_exists_in_content, read_strm_texts
 from utils import polite
+from utils.ytdlp_runner import YtdlpRunner, pause_between_batches, sleep_requests_args, wait_between_channels
 from utils.scan_cache import ScanCache, OLD_SKIP_DAYS, FAILED_SKIP_HOURS
+from utils.storyboard_chapter_images import pick_storyboard, make_chapter_images
+from utils.nfo_update import find_strm_items, nfo_path_for, read_nfo_tag
 import json
 import os
-import requests
 import re
 import random
 import subprocess
@@ -16,15 +18,13 @@ from utils.episode_numbering import (
 import time
 from datetime import datetime, timedelta
 from cachetools import TTLCache
-from clases.config import config as c
-from clases.worker import worker as w
-from clases.folders import folders as f
-from clases.nfo import nfo as n
-from clases.log import log as l
-from clases.jellyfin_notifier.jellyfin_notifier import JellyfinNotifier
+from core import config as c
+from core import folders as f
+from core import nfo as n
+from core import log as l
+from core.jellyfin_notifier import JellyfinNotifier
 
 
-## -- TWITCH CLASS
 class Twitch:
     def __init__(self, channel):
         self.channel = channel
@@ -66,7 +66,7 @@ class Twitch:
         return channel_name
 
     def get_direct(self):
-        # Get current livestream. Empty string when the channel is offline.
+        # The current live stream. Empty when the channel is offline.
         l.log("twitch", "Getting direct stream (live)")
         output = run_ytdlp([
             '--print', METADATA_FORMAT,
@@ -106,26 +106,17 @@ class Twitch:
             }
         ]
 
-        if _cooling_down(self.op):
+        response = polite.polite_request(
+            "POST", 'https://gql.twitch.tv/gql', self.op, global_key=GLOBAL, headers=headers, json=data
+        )
+        if response is None:
             return []
         try:
-            response = requests.post(
-                'https://gql.twitch.tv/gql',
-                headers=headers,
-                json=data,
-                timeout=15
-            )
-            if response.status_code in (429, 503):
-                retry_after = polite.parse_retry_after(response.headers.get("Retry-After"))
-                delay = polite.record_failure(GLOBAL, retry_after, base=60.0, cap=1800.0)
-                l.log("twitch", f"[polite] Twitch API answered {response.status_code}. Cooling down {delay:.0f}s")
-                return []
             result = response.json()
-            # A good answer is a list. An error answer is a dict.
-            return result if isinstance(result, list) else []
-        except Exception as e:
-            l.log("twitch", f"Error getting pictures from Twitch API: {e}")
+        except ValueError:
             return []
+        # A good answer is a list. An error answer is a dict.
+        return result if isinstance(result, list) else []
 
     def get_thumbs(self):
         l.log("twitch", f"Getting thumbnails for channel: {self.channel}")
@@ -203,10 +194,17 @@ class Twitch:
             if re.fullmatch(r'v\d+', line) and line not in ids:
                 ids.append(line)
 
-        known_texts = read_strm_texts(f"{media_folder}/{sanitize(self.channel)}")
+        channel_path = f"{media_folder}/{sanitize(self.channel)}"
+        known_texts = read_strm_texts(channel_path)
+        # VODs added while still recording: load them again to fix their NFO
+        recording = _load_recording(channel_path)
         skipped = scan_cache.skipped(self.cache_key)
         wanted = []
         for video_id in ids:
+            if video_id in recording:
+                if video_id not in skipped:
+                    wanted.append(video_id)
+                continue
             if any(video_id in text for text in known_texts):
                 if stop_on_existing:
                     l.log("twitch", f'Video {video_id} already exists, stop looking for older videos')
@@ -257,39 +255,40 @@ class Twitch:
         scan_cache.skip(self.cache_key, failed, FAILED_SKIP_HOURS * 3600)
         l.log("twitch", f"Got {len(lines)} new video entries")
         return lines
-## -- END
 
 recent_requests = TTLCache(maxsize=200, ttl=30)
 
-## -- LOAD CONFIG AND CHANNELS FILES
-ytdlp2strm_config = c.config(
-    './config/config.json'
-).get_config()
-
-config = c.config(
-    './plugins/twitch/config.json'
-).get_config()
-
-channels = c.config(
-    config["channels_list_file"]
-).get_channels()
+# Settings
+ytdlp2strm_config = c.Config(c.GENERAL_FILE).get_config()
+config = c.Config(c.plugin_config_file('twitch')).get_config()
+channels = c.Config(config["channels_list_file"]).get_channels()
 
 media_folder = config["strm_output_folder"]
-channels_list = config["channels_list_file"]
 source_platform = "twitch"
+server_url = c.server_url(ytdlp2strm_config)
 sha256_channelShell = "580ab410bcd0c1ad194224957ae2241e5d252b2c5173d8e0cce9d32d5bb14efe"
 client_id = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 client_version = "21e5a00f-b4e2-4fe7-a6a1-13de6e72e9b1"
-# One JSON object per line. JSON escapes newlines and quotes, so a
-# description with ";" or line breaks cannot shift the fields.
-METADATA_FORMAT = '%(.{id,title,description,thumbnail,upload_date,duration})j'
+# One JSON line per video, so line breaks in a description cannot break the parsing.
+# 'formats' has the storyboard, used for chapter images (no second yt-dlp call needed).
+METADATA_FORMAT = '%(.{id,title,description,thumbnail,upload_date,duration,is_live,chapters,formats})j'
+# Per channel: IDs of VODs that were added while the stream was still recording.
+# A recording VOD has no image and a wrong duration. After the stream ends, its NFO is written again.
+RECORDING_FILE = ".recording_vods.json"
 
-days_after = str(config.get("days_dateafter", "10"))
 videos_limit = str(config.get("videos_limit", "10"))
 cookies = config.get("cookies", "")
 cookie_value = config.get("cookie_value", "")
 episode_format = str(config.get("episode_format", "sequential")).lower()
 video_quality = str(config.get("video_quality", "best")).strip().lower()
+# Where to save chapter images:
+#   "separate"  = <chapter_images_folder>/<video_id>/000.jpg (use a fast disk for the folder)
+#   "alongside" = <episode name>-chapters/000.jpg next to the episode's .strm file
+#   "off"       = no chapter images
+chapter_images_location = str(config.get("chapter_images_location", "separate")).strip().lower()
+if chapter_images_location not in ("separate", "alongside", "off"):
+    raise ValueError(f'chapter_images_location must be "separate", "alongside" or "off", found: {chapter_images_location!r}')
+chapter_images_folder = str(config.get("chapter_images_folder", "./chapter_images")).strip()
 
 
 def _config_int(key, default):
@@ -300,10 +299,10 @@ def _config_int(key, default):
 
 
 # Stop reading a channel's video list at the first video that already has an STRM
-stop_on_existing = str(config.get("stop_on_existing", "False")).strip().lower() in ("true", "1", "yes", "on")
-# Random wait (in seconds) between channels. 0 and 0 = no wait.
-channel_delay_min = max(0, _config_int("channel_delay_min", 0))
-channel_delay_max = max(channel_delay_min, _config_int("channel_delay_max", 0))
+stop_on_existing = c.get_bool(config, "stop_on_existing")
+# Random wait (in seconds) between channels. 0 and 0 = no wait. Default 10 to 60.
+channel_delay_min = max(0, _config_int("channel_delay_min", 10))
+channel_delay_max = max(channel_delay_min, _config_int("channel_delay_max", 60))
 # Seconds yt-dlp waits between its requests when listing IDs. Also the base of the pause
 # between groups of videos being loaded (0 = no wait).
 try:
@@ -327,60 +326,86 @@ def set_cookies_to_command(command):
 
 
 GLOBAL = polite.TWITCH_GLOBAL
-
-
-def _cooling_down(op=None):
-    return polite.remaining(GLOBAL) > 0 or bool(op and polite.remaining(op) > 0)
-
-
-def _cooldown_response(op):
-    """503 with Retry-After while `op` (or all of Twitch) is cooling down, else None."""
-    wait = max(polite.remaining(op), polite.remaining(GLOBAL))
-    if wait <= 0:
-        return None
-    return ("Twitch is rate limiting us. Try again later.", 503,
-            {"Retry-After": str(int(wait) + 1)})
+_runner = YtdlpRunner("twitch", GLOBAL)
+_cooling_down = _runner.cooling_down
+_cooldown_response = _runner.cooldown_response
+_extraction_failed = _runner.extraction_failed
 
 
 def run_ytdlp(args, use_cookies=True, op=None):
-    """Run yt-dlp (with the cookies from the config) and return the output text.
-
-    op names the operation for cooldowns (for example "extract:<id>").
-    While it, or the global cooldown, is active yt-dlp is not run and "" is returned.
-    When the output says Twitch asked us to slow down, a cooldown starts.
-    """
-    if _cooling_down(op):
-        l.log("twitch", f"[polite] {op or 'twitch'} is cooling down, yt-dlp not run")
-        return ""
-
+    """Run yt-dlp (with the cookies from the config) and return the output text."""
     command = ['yt-dlp', *args]
     if use_cookies:
         set_cookies_to_command(command)
-    output = w.worker(command).output() or ""
-
-    if polite.looks_rate_limited(output):
-        delay = polite.record_failure(op or GLOBAL, base=30.0, cap=1800.0)
-        polite.record_failure(GLOBAL, base=60.0, cap=1800.0)
-        l.log("twitch", f"[polite] Twitch asked us to slow down ({op or 'twitch'}). Cooling down {delay:.0f}s")
-    else:
-        polite.record_success(op or GLOBAL)
-    return output
+    return _runner.run(command, op)
 
 
 def _pause_between_batches():
-    """Short random pause between groups of videos. Not inside one video: yt-dlp
-    would then sleep before each of its many requests and a group takes minutes."""
-    if request_sleep_seconds > 0:
-        time.sleep(random.uniform(1, 3) * request_sleep_seconds)
+    pause_between_batches(request_sleep_seconds)
 
 
 def _sleep_requests_args():
-    return ['--sleep-requests', str(request_sleep_seconds)] if request_sleep_seconds > 0 else []
-## -- END
+    return sleep_requests_args(request_sleep_seconds)
+
+def _load_recording(channel_path):
+    try:
+        with open(os.path.join(channel_path, RECORDING_FILE), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_recording(channel_path, recording):
+    # Forget IDs whose STRM was removed
+    recording = {i: s for i, s in recording.items() if video_id_exists_in_content(channel_path, i)}
+    path = os.path.join(channel_path, RECORDING_FILE)
+    try:
+        if recording:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(recording, fh)
+        elif os.path.isfile(path):
+            os.remove(path)
+    except Exception as e:
+        l.log("twitch", f"Could not save {RECORDING_FILE}: {e}")
 
 
-def video_id_exists_in_content(media_folder, video_id):
-    return find_strm_path_for_video_id(media_folder, video_id) is not None
+def _chapter_image_folder(video_id, strm_path):
+    """Folder of the chapter images of a VOD, or None when there are none."""
+    if chapter_images_location == "alongside":
+        return os.path.abspath(os.path.splitext(strm_path)[0] + "-chapters")  # next to the episode
+    if chapter_images_location == "separate":
+        return os.path.abspath(os.path.join(chapter_images_folder, video_id))
+    return None
+
+
+def _make_chapter_images(metadata, strm_path):
+    """Save the chapter images of a VOD that has stopped recording. Safe to call again:
+    it does nothing when all images exist."""
+    video_id = metadata["video_id"]
+    image_folder = _chapter_image_folder(video_id, strm_path)
+    if not image_folder or metadata["is_live"] or not metadata["chapters"]:
+        return
+    if os.path.isdir(image_folder) and len(os.listdir(image_folder)) >= len(metadata["chapters"]):
+        return
+    if not metadata.get("storyboard"):
+        l.log("twitch", f"No storyboard for {video_id}, no chapter images")
+        return
+    if _cooling_down():
+        return
+    l.log("twitch", f"Making chapter images for {video_id}")
+    try:
+        make_chapter_images(
+            metadata["storyboard"],
+            metadata["chapters"],
+            metadata["duration_seconds"] or 0,
+            image_folder,
+            op="chapters:sheets",
+            global_key=GLOBAL,
+            log=lambda message: l.log("twitch", message),
+            sleep_seconds=request_sleep_seconds,
+        )
+    except Exception as e:
+        l.log("twitch", f"Could not make chapter images for {video_id}: {e}")
 
 
 def parse_twitch_metadata_line(line, twitch_channel, source):
@@ -415,7 +440,12 @@ def parse_twitch_metadata_line(line, twitch_channel, source):
     runtime = str(round(duration_seconds / 60)) if duration_seconds else ""
 
     # Remove the "YYYY-MM-DD HHMM" stamp yt-dlp can add to titles
-    video_name = re.sub(r'\d{4}-\d{2}-\d{2} \d{4}', '', data.get('title') or '').strip() or video_id
+    video_name = re.sub(
+        r'(?:\s*[|?]\s*@[\w]+)?\s*\d{4}-\d{2}-\d{2}\s+\d{2}[：:]\d{2}\s*$|'
+        r'\s*\|\s*@[\w]+\s*$',
+        '',
+        data.get('title') or ''
+    ).strip() or video_id
 
     return {
         "video_id": video_id,
@@ -425,22 +455,38 @@ def parse_twitch_metadata_line(line, twitch_channel, source):
         "upload_date": date.strftime('%Y-%m-%d'),
         "year": date.year,
         "duration_seconds": duration_seconds or "",
-        "runtime": runtime
+        "runtime": runtime,
+        # True while the VOD of a live stream is still recording
+        "is_live": bool(data.get('is_live')),
+        # (start seconds, title, chapter number). Titles are the games played.
+        # The number is the position in yt-dlp's list: it names the chapter image file.
+        "chapters": [
+            (int(c.get('start_time') or 0), c['title'], number)
+            for number, c in enumerate(data.get('chapters') or [])
+            if isinstance(c, dict) and c.get('title')
+        ],
+        # Unique chapter titles, in order.
+        "tags": list(dict.fromkeys(
+            c['title'] for c in (data.get('chapters') or [])
+            if isinstance(c, dict) and c.get('title')
+        )),
+        # Seek-bar previews, used to make chapter images
+        "storyboard": pick_storyboard(data.get('formats')),
     }
 
 
 def _strm_content(method, twitch_channel, video_id):
-    return "http://{}:{}/{}/{}/{}@{}".format(
-        ytdlp2strm_config['ytdlp2strm_host'],
-        ytdlp2strm_config['ytdlp2strm_port'],
-        source_platform,
-        method,
-        twitch_channel,
-        video_id
-    )
+    return f"{server_url}/{source_platform}/{method}/{twitch_channel}@{video_id}"
 
 
-def _episode_nfo_data(metadata, twitch_channel, item_name, title, sorttitle, episode):
+def _episode_nfo_data(metadata, twitch_channel, item_name, title, sorttitle, episode, strm_path=None):
+    # Chapters get the path of their image. The image may not exist yet (it is made when the
+    # VOD stops recording, or may fail), so a reader must check that the file exists.
+    image_folder = _chapter_image_folder(metadata["video_id"], strm_path) if strm_path else None
+    chapters = [
+        (start, chapter_title, os.path.join(image_folder, f"{number:03d}.jpg") if image_folder else "")
+        for start, chapter_title, number in metadata["chapters"]
+    ]
     return {
         "item_name": item_name,
         "title": title,
@@ -455,42 +501,110 @@ def _episode_nfo_data(metadata, twitch_channel, item_name, title, sorttitle, epi
         "channel": twitch_channel,
         "uniqueid": metadata["video_id"],
         "uniqueid_type": "twitch",
+        "tags": metadata["tags"],
+        "chapters": chapters,
         "duration_seconds": metadata["duration_seconds"],
         "runtime": metadata["runtime"],
         "plot": metadata["description"].replace('\n', ' <br/>\n '),
         "season": str(metadata["year"]),
         "episode": episode,
-        "preview": metadata["thumbnail"],
-        "video_codec": "h264",
-        "audio_codec": "aac"
+        "preview": metadata["thumbnail"]
     }
 
+def _parse_strm(text):
+    """(channel, video id) from the text of a VOD STRM, or None (live STRM, other platform)."""
+    match = re.search(rf'/{source_platform}/[^/]+/([^/@\s]+)@(v\d+)$', text)
+    return (match.group(1), match.group(2)) if match else None
 
-def _only_videos_before_first_existing(lines, channel_path, twitch_channel):
-    """Keep the video lines that come before the first one with an existing STRM.
 
-    `lines` must be newest first (the order yt-dlp returns).
-    """
-    new_lines = []
-    for line in lines:
-        metadata = parse_twitch_metadata_line(line, twitch_channel, "videos")
-        if metadata and video_id_exists_in_content(channel_path, metadata["video_id"]):
-            l.log("twitch", f'Video {metadata["video_id"]} already exists, stop looking for older videos')
+def _rewrite_episode_nfo(metadata, twitch_channel, strm_path):
+    """Write the NFO of an existing STRM again, at the same path. Keep its dateadded."""
+    item_name = os.path.splitext(os.path.basename(strm_path))[0]
+    data = _episode_nfo_data(
+        metadata,
+        twitch_channel,
+        item_name=item_name,
+        title=sanitize(metadata["video_name"]),
+        sorttitle=item_name,
+        episode=extract_episode_number(item_name),
+        strm_path=strm_path
+    )
+    old_dateadded = read_nfo_tag(nfo_path_for(strm_path), "dateadded")
+    if old_dateadded:
+        data["dateadded"] = old_dateadded
+    n.Nfo("episode", os.path.dirname(strm_path), data).make_nfo(overwrite=True)
+    _make_chapter_images(metadata, strm_path)  # only makes the missing ones
+
+
+def update_nfos():
+    """nfo mode: write the NFO again for every VOD that has an STRM.
+    Makes no new STRM files. Downloads missing episode images and chapter images."""
+    items = find_strm_items(media_folder, _parse_strm)
+    l.log("twitch", f"[nfo] Found {len(items)} VOD STRM files to update")
+
+    # Group by channel, so each channel uses its own cooldown name
+    by_channel = {}
+    for strm_path, (twitch_channel, video_id) in items:
+        by_channel.setdefault(twitch_channel, []).append((strm_path, video_id))
+
+    updated = 0
+    for index, (twitch_channel, group) in enumerate(by_channel.items()):
+        if polite.remaining(GLOBAL) > 0:
+            l.log("twitch", "[nfo] Twitch is rate limiting us. Stopped, run it again later.")
             break
-        new_lines.append(line)
-    return new_lines
+        if index:
+            wait_between_channels("twitch", channel_delay_min, channel_delay_max)
+        l.log("twitch", f"[nfo] Channel {twitch_channel}: {len(group)} VODs")
+        op = f"channel:{twitch_channel}"
+        done = []
+        for start in range(0, len(group), DETAIL_BATCH_SIZE):
+            batch = group[start:start + DETAIL_BATCH_SIZE]
+            if start:
+                _pause_between_batches()
+            output = run_ytdlp([
+                '--print', METADATA_FORMAT,
+                '--ignore-errors',
+                '--no-warnings',
+                *[f'https://www.twitch.tv/videos/{video_id[1:]}' for _, video_id in batch]
+            ], op=op)
+            if _cooling_down(op):
+                l.log("twitch", f"[nfo] {twitch_channel} is cooling down, rest of the channel skipped")
+                break
+            found = {}
+            for line in output.splitlines():
+                metadata = parse_twitch_metadata_line(line, twitch_channel, "nfo")
+                if metadata:
+                    found[metadata["video_id"]] = metadata
+            for strm_path, video_id in batch:
+                metadata = found.get(video_id)
+                if not metadata:
+                    l.log("twitch", f"[nfo] {video_id} not found (deleted or expired?), NFO kept")
+                elif metadata["is_live"]:
+                    l.log("twitch", f"[nfo] {video_id} is still recording, NFO kept")
+                else:
+                    _rewrite_episode_nfo(metadata, twitch_channel, strm_path)
+                    done.append(video_id)
+        updated += len(done)
+
+        # These VODs have their final NFO now: the normal scan does not need to fix them
+        channel_path = f"{media_folder}/{sanitize(twitch_channel)}"
+        recording = _load_recording(channel_path)
+        if any(video_id in recording for video_id in done):
+            for video_id in done:
+                recording.pop(video_id, None)
+            _save_recording(channel_path, recording)
+
+    l.log("twitch", f"[nfo] Done, {updated} NFO files updated")
+    jellyfin_notifier = JellyfinNotifier(config)
+    if updated and jellyfin_notifier.enabled:
+        jellyfin_notifier.notify_new_content(media_folder)
+    return True
 
 
-def _wait_between_channels():
-    if channel_delay_max <= 0:
-        return
-    delay = random.uniform(channel_delay_min, channel_delay_max)
-    l.log("twitch", f'Waiting {delay:.1f}s before the next channel...')
-    time.sleep(delay)
-
-
-## -- MANDATORY TO_STRM FUNCTION
+# Every plugin must have to_strm(method)
 def to_strm(method):
+    if method == 'nfo':
+        return update_nfos()
     use_mmdd = episode_format == 'mmdd'
     use_yyyymmdd = episode_format == 'yyyymmdd'
 
@@ -501,23 +615,21 @@ def to_strm(method):
             l.log("twitch", "[polite] Twitch is rate limiting us. Scan stopped, it will run again later.")
             break
         if index > 0:
-            _wait_between_channels()
+            wait_between_channels("twitch", channel_delay_min, channel_delay_max)
         l.log("twitch", f"Preparing channel {twitch_channel}")
         twitch_channel = twitch_channel.replace('https://www.twitch.tv/', '').strip('/')
         twitch = Twitch(twitch_channel)
         if _cooling_down(twitch.op):
-            # The answers are empty. Do not touch the files (an empty live check would remove the live STRM).
+            # The answers are empty. Change no files (an empty live check would delete the live STRM).
             l.log("twitch", f"[polite] {twitch_channel} skipped, cooling down")
             continue
 
         channel_folder = sanitize(twitch_channel)
         channel_path = f"{media_folder}/{channel_folder}"
 
-        # -- MAKES CHANNEL DIR IF NOT EXIST
-        f.folders().make_clean_folder(channel_path, False, ytdlp2strm_config)
+        f.Folders().make_clean_folder(channel_path, False, ytdlp2strm_config)
 
-        ## -- BUILD CHANNEL NFO FILE
-        n.nfo(
+        n.Nfo(
             "tvshow",
             channel_path,
             {
@@ -530,37 +642,40 @@ def to_strm(method):
                 "studio": "Twitch"
             }
         ).make_nfo()
-        ## -- END
 
         new_files = 0
 
-        ## -- GET ON AIR STREAMING
-        live_name = sanitize(f"!000-live-{twitch_channel}")
+        # Live stream
+        live_name = sanitize(f"!000-live-{twitch_channel}")  # fixed name
         live_strm_path = f"{channel_path}/{live_name}.strm"
         live_metadata = parse_twitch_metadata_line(twitch.direct[0], twitch_channel, "direct") if twitch.direct[0] else None
 
         if live_metadata:
+            # For live streams yt-dlp sets title = "<channel> (live)" and puts the
+            # real stream title in description. Use the description as the title.
+            stream_title = live_metadata["description"].strip()
+            if stream_title:
+                live_metadata["video_name"] = stream_title
+                live_metadata["description"] = ""
             if not os.path.isfile(live_strm_path):
-                f.folders().write_file(
+                f.Folders().write_file(
                     live_strm_path,
                     _strm_content(method, twitch_channel, live_metadata["video_id"])
                 )
                 new_files += 1
 
-            ## -- BUILD LIVE NFO FILE
-            n.nfo(
+            n.Nfo(
                 "episode",
                 channel_path,
                 _episode_nfo_data(
                     live_metadata,
                     twitch_channel,
                     item_name=live_name,
-                    title=sanitize(f'!000-live-{live_metadata["video_name"]}'),
-                    sorttitle=sanitize(live_metadata["video_name"]),
+                    title=sanitize(f'[LIVE] {live_metadata["video_name"]}'),
+                    sorttitle=live_name,
                     episode="1"
                 )
-            ).make_nfo()
-            ## -- END
+            ).make_nfo(overwrite=True)  # The live file name is fixed: update the title on every scan
         else:
             l.log("twitch", "The channel is not currently live")
             for ext in ('.strm', '.nfo', '.png'):
@@ -568,29 +683,52 @@ def to_strm(method):
                     os.remove(live_strm_path.replace('.strm', ext))
                 except Exception:
                     pass
-        ## -- END
 
-        ## -- GET VIDEOS TAB
-        # Videos are newest first here. Cut the list at the first existing video.
+        # Videos (VODs). get_videos already stopped at the first existing one (stop_on_existing).
         video_lines = twitch.videos
-        if stop_on_existing:
-            video_lines = _only_videos_before_first_existing(video_lines, channel_path, twitch_channel)
-        # Reverse video list so oldest videos get lower episode numbers
+        recording = _load_recording(channel_path)
+        # Oldest first, so older videos get lower episode numbers
         for line in reversed(video_lines):
             metadata = parse_twitch_metadata_line(line, twitch_channel, "videos")
             if not metadata:
                 continue
 
             video_id = metadata["video_id"]
-            if video_id_exists_in_content(channel_path, video_id):
-                l.log("twitch", f'Video {video_id} already exists')
+            existing_strm = find_strm_path_for_video_id(channel_path, video_id)
+            if existing_strm:
+                if video_id in recording and not metadata["is_live"]:
+                    sig = [metadata["duration_seconds"], len(metadata["chapters"])]
+                    if recording[video_id] != sig:
+                        # Duration or chapters changed: write the NFO again
+                        item_name = os.path.splitext(os.path.basename(existing_strm))[0]
+                        l.log("twitch", f'Video {video_id} finished recording, updating its NFO')
+                        n.Nfo(
+                            "episode",
+                            os.path.dirname(existing_strm),
+                            _episode_nfo_data(
+                                metadata,
+                                twitch_channel,
+                                item_name=item_name,
+                                title=sanitize(metadata["video_name"]),
+                                sorttitle=item_name,
+                                episode=extract_episode_number(item_name),
+                                strm_path=existing_strm
+                            )
+                        ).make_nfo(overwrite=True)
+                        recording[video_id] = sig
+                        new_files += 1  # Jellyfin must read the new NFO
+                        _make_chapter_images(metadata, existing_strm)
+                    else:
+                        _make_chapter_images(metadata, existing_strm)  # Try again if the first try failed
+                        recording.pop(video_id)  # Same as last scan: done
+                else:
+                    l.log("twitch", f'Video {video_id} already exists')
                 continue
 
-            # Create season folder based on video year (BEFORE creating NFO)
+            # One season folder per year
             season_path = f"{channel_path}/Season {metadata['year']}"
             os.makedirs(season_path, exist_ok=True)
 
-            # Format title with episode number
             formatted_title = format_episode_title(
                 metadata["video_name"],
                 season_path,
@@ -599,9 +737,9 @@ def to_strm(method):
                 use_yyyymmdd=use_yyyymmdd
             )
             item_name = sanitize(formatted_title)
+            file_path = f"{season_path}/{item_name}.strm"
 
-            ## -- BUILD VIDEO NFO FILE
-            n.nfo(
+            n.Nfo(
                 "episode",
                 season_path,
                 _episode_nfo_data(
@@ -610,24 +748,27 @@ def to_strm(method):
                     item_name=item_name,
                     title=sanitize(metadata["video_name"]),
                     sorttitle=item_name,
-                    episode=extract_episode_number(formatted_title)
+                    episode=extract_episode_number(formatted_title),
+                    strm_path=file_path
                 )
             ).make_nfo()
-            ## -- END
 
-            file_path = f"{season_path}/{item_name}.strm"
             if not os.path.isfile(file_path):
-                f.folders().write_file(file_path, _strm_content(method, twitch_channel, video_id))
+                f.Folders().write_file(file_path, _strm_content(method, twitch_channel, video_id))
                 new_files += 1
+            if metadata["is_live"]:
+                recording[video_id] = None
+            else:
+                _make_chapter_images(metadata, file_path)
+
+        _save_recording(channel_path, recording)
 
         # Notify Jellyfin/Emby only when this channel has new videos
         jellyfin_notifier = JellyfinNotifier(config)
         if new_files and jellyfin_notifier.enabled:
             jellyfin_notifier.notify_new_content(channel_path)
-        ## -- END
 
     return True
-## -- END
 
 
 def _resolve_twitch_source(twitch_id):
@@ -656,17 +797,7 @@ def _resolve_twitch_source(twitch_id):
     return None, None
 
 
-def _extraction_failed(op, message):
-    """Log a failed extraction. Start a cooldown so repeated requests do not retry at once.
-    Answer 503 if Twitch asked us to slow down, otherwise 404."""
-    l.log("twitch", message)
-    if _cooling_down(op):
-        return _cooldown_response(op)
-    polite.record_failure(op, base=30.0, cap=600.0)
-    return "Stream not found.", 404
-
-
-## --  REDIRECT VIDEO DATA
+# Playback (called by routes.py)
 def direct(twitch_id, remote_addr):
     cache_key = f"{remote_addr}_{twitch_id}"
     if cache_key not in recent_requests:

@@ -1,257 +1,142 @@
-import json
 import shlex
 import os
 import sys
 import datetime
 import schedule
-from clases.config import config as c
-from clases.cron import cron as cron
-from clases.log import log as l
+from core import config as c
+from utils.plugin_loader import available_plugins, enabled_plugins
+from core import log as l
 from flask_socketio import emit
-from subprocess import Popen, PIPE
+from subprocess import Popen, PIPE, STDOUT
+
 
 class Ui:
-    cli_history = []  # Historial del CLI compartido entre todas las instancias
-    max_history_lines = 1000  # Máximo de líneas a mantener
-    is_running = False  # Estado de ejecución compartido
-
-    def __init__(self):
-        self.config_file = 'config/config.json'
-        self.plugins_file = 'config/plugins.py'
-        self.crons_file = 'config/crons.json'
+    # Shared by all instances
+    cli_history = []
+    max_history_lines = 1000
+    is_running = False
 
     @property
     def general_settings(self):
-        # Leer el archivo de configuración
-        data = []
-        with open(self.config_file, 'r') as file:
-            data = json.load(file)
-        return data
-    
+        return c.Config(c.GENERAL_FILE).get_config()
+
     @general_settings.setter
     def general_settings(self, data):
-        # Guardar los valores en el archivo de configuración
-        with open(self.config_file, 'w') as file:
-            json.dump(data, file)
-
-    @property
-    def plugins_py(self):
-        data = []
-        with open(self.plugins_file, 'r') as file:
-            data = file.read()
-        return data
-    
-    @plugins_py.setter
-    def plugins_py(self, data):
-        with open(self.plugins_file, 'w', newline="") as file:
-            file.write(data)
+        c.Config(c.GENERAL_FILE).save(data)
 
     @property
     def plugins(self):
+        enabled = enabled_plugins()
         plugins = []
-        
-        for plugin in self.plugins_py.split('\n'):
-            if 'plugins.' in plugin:
-                # Determinar si el plugin está habilitado
-                is_enabled = not '#' in plugin
-                
-                # Extraer el nombre del plugin (con o sin #)
-                if is_enabled:
-                    name = plugin.split('plugins.')[1].split(' ')[0]
-                else:
-                    # Si está comentado, remover el # para obtener el nombre
-                    name = plugin.split('plugins.')[1].split(' ')[0]
-                
-                path = '{}/{}'.format(
-                    './plugins',
-                    name
-                )
-                
-                try:
-                    config = c.config(
-                        '{}/{}'.format(
-                            path,
-                            'config.json'
-                        )
-                    ).get_config()
-
-                    channels = c.config(
-                        config['channels_list_file']
-                    ).get_channels()
-                except Exception:
-                    # Si no se puede cargar la config, usar valores por defecto
-                    config = {}
-                    channels = None
-
-                plugins.append(
-                    {
-                        'name' : name,
-                        'path' : path,
-                        'enabled' : is_enabled,
-                        'config' :  config,
-                        'channels' : channels
-                    }
-                )
-
+        for name in available_plugins():
+            try:
+                config = c.Config(c.plugin_config_file(name)).get_config()
+                channels_file = config['channels_list_file']
+                channels = c.Config(channels_file).get_channels()
+            except Exception:
+                # Config cannot be loaded: show the plugin with defaults
+                config, channels_file, channels = {}, '', None
+            plugins.append({
+                'name': name,
+                'path': c.plugin_dir(name),
+                'channels_file': channels_file,
+                'enabled': name in enabled,
+                'config': config,
+                'channels': channels,
+            })
         return plugins
-    
-    @plugins.setter
-    def plugins(self, data):
-        config_file = data['config_file']
-        data.pop('config_file', None)
 
-        if 'channels' in data:
-            with open(config_file, 'w', newline="") as file:
-                file.write(
-                    json.dumps(
-                        data['channels'],
-                        indent=4
-                    )
-                )
-        else:
-            with open(config_file, 'w') as file:
-                json.dump(data, file)
+    def save_plugin_config(self, name, data):
+        c.Config(c.plugin_config_file(name)).save(data)
 
+    def save_plugin_channels(self, plugin, channels):
+        """Save to the file the plugin reads (channels_list_file in its config)."""
+        c.Config(plugin['channels_file']).save(channels)
 
     @property
     def crons(self):
-        data = []
-        with open(self.crons_file, 'r') as file:
-            data = json.load(file)
-        return data
-    
+        return c.Config(c.CRONS_FILE).get_config()
+
     @crons.setter
     def crons(self, data):
-        with open(self.crons_file, 'w', newline="") as file:
-            file.write(data)
+        c.Config(c.CRONS_FILE).save(data)
 
     def get_last_executions(self):
-        """Obtiene la última ejecución de cada plugin desde los logs"""
-        log_file = 'ytdlp2strm.log'
+        """Last run of each plugin, read from the log ("CLI : Running <plugin> with ...")"""
         last_executions = {}
-        
-        if not os.path.exists(log_file):
+        if not os.path.exists(l.LOG_FILE):
             return last_executions
-        
+
         try:
-            with open(log_file, 'r', encoding='utf-8', errors='ignore') as file:
+            with open(l.LOG_FILE, 'r', encoding='utf-8', errors='ignore') as file:
                 lines = file.readlines()
-                
-                # Leer el archivo de atrás hacia adelante para encontrar la última ejecución
-                for line in reversed(lines):
-                    try:
-                        # Buscar líneas que contengan "Running <plugin> with"
-                        if 'CLI : Running' in line and 'with' in line:
-                            # Extraer timestamp
-                            timestamp_str = line.split(']')[0][1:]
-                            log_time = datetime.datetime.fromisoformat(timestamp_str)
-                            
-                            # Extraer nombre del plugin
-                            plugin_name = line.split('Running ')[1].split(' with')[0].strip()
-                            
-                            # Solo guardar si no tenemos ya una ejecución más reciente
-                            if plugin_name not in last_executions:
-                                last_executions[plugin_name] = log_time
-                    except (ValueError, IndexError):
-                        continue
-        except Exception as e:
+            for line in reversed(lines):  # newest first
+                if 'CLI : Running' not in line or 'with' not in line:
+                    continue
+                try:
+                    log_time = datetime.datetime.fromisoformat(line.split(']')[0][1:])
+                    plugin_name = line.split('Running ')[1].split(' with')[0].strip()
+                except (ValueError, IndexError):
+                    continue
+                last_executions.setdefault(plugin_name, log_time)
+        except Exception:
             pass
-        
         return last_executions
 
     def get_next_executions(self):
-        """Obtiene la próxima ejecución de cada CRON desde schedule"""
+        """Next run of each plugin, read from the scheduled cron jobs"""
         next_executions = {}
-        
-        try:
-            # Obtener todos los jobs programados
-            jobs = schedule.get_jobs()
-            
-            for job in jobs:
-                try:
-                    # El job tiene la información del comando en job.job_func.args
-                    if hasattr(job.job_func, 'args') and job.job_func.args:
-                        command_args = job.job_func.args[0]
-                        if isinstance(command_args, list) and len(command_args) > 1:
-                            # Extraer el nombre del plugin del comando
-                            plugin_name = command_args[1]
-                            
-                            # Obtener la próxima ejecución
-                            next_run = job.next_run
-                            
-                            # Solo guardar si no tenemos ya una ejecución más cercana
-                            if plugin_name not in next_executions or next_run < next_executions[plugin_name]:
-                                next_executions[plugin_name] = next_run
-                except (AttributeError, IndexError, TypeError):
-                    continue
-        except Exception as e:
-            pass
-        
+        for job in schedule.get_jobs():
+            try:
+                # The job's first argument is the cli command, like ['--media', 'youtube', ...]
+                command_args = job.job_func.args[0]
+                plugin_name = command_args[1]
+            except (AttributeError, IndexError, TypeError):
+                continue
+            if plugin_name not in next_executions or job.next_run < next_executions[plugin_name]:
+                next_executions[plugin_name] = job.next_run
         return next_executions
 
     def handle_output(self, output):
         output_text = output.strip()
-        # Agregar al historial
         Ui.cli_history.append(output_text)
-        # Mantener solo las últimas max_history_lines líneas
-        if len(Ui.cli_history) > Ui.max_history_lines:
-            Ui.cli_history = Ui.cli_history[-Ui.max_history_lines:]
-        # Enviar a todos los clientes conectados
-        emit('command_output', output_text, broadcast=True)
+        Ui.cli_history = Ui.cli_history[-Ui.max_history_lines:]
+        emit('command_output', output_text, broadcast=True)  # to all open pages
+
+    def _finish(self):
+        Ui.is_running = False
+        emit('command_completed', {'data': 'Command completed'}, broadcast=True)
 
     def handle_command(self, command):
-        # Marcar que hay una ejecución en curso
         Ui.is_running = True
         emit('execution_started', {}, broadcast=True)
 
-        try :
-            # Tokenizar respetando el SO (evita que shlex en modo posix rompa
-            # rutas con barras invertidas en Windows).
-            parts = shlex.split(str(command), posix=(os.name != 'nt'))
+        # Only accept "python [-u] cli.py <args>". We always run this same
+        # Python with cli.py ("python" may not exist on Linux, see #106).
+        secure_command = None
+        try:
+            parts = shlex.split(str(command))
+        except ValueError:
+            parts = []
+        if parts and parts[0] in ('python', 'python3', 'py'):
+            rest = parts[1:]
+            if rest and rest[0] == '-u':
+                rest = rest[1:]
+            if rest and rest[0] == 'cli.py':
+                secure_command = [sys.executable, '-u', 'cli.py'] + rest[1:]
 
-            # Only accept "python [-u] cli.py <args>". The program that runs is
-            # always this Python interpreter with cli.py, built here on the
-            # server. Fix #106: "python" may not exist on Linux, so use
-            # sys.executable.
-            secure_command = None
-            if parts and parts[0] in ('python', 'python3', 'py'):
-                rest = parts[1:]
-                if rest and rest[0] == '-u':
-                    rest = rest[1:]
-                if rest and rest[0] == 'cli.py':
-                    secure_command = [sys.executable, '-u', 'cli.py'] + rest[1:]
-
-            if secure_command:
-
-                # Iniciar el proceso
-                process = Popen(secure_command, stdout=PIPE, stderr=PIPE, text=True, encoding='utf-8')
-
-                # Leer y emitir la salida en tiempo real
-                while True:
-                    output = process.stdout.readline()
-                    if output == '' and process.poll() is not None:
-                        break
-                    if output:
-                        self.handle_output(output)
-                        l.log('ui', output)
-
-                
-                # Marcar que la ejecución terminó
-                Ui.is_running = False
-                emit('command_completed', {'data': 'Comando completado'}, broadcast=True)
-
-                # Manejar salida de error si existe
-                _, stderr = process.communicate()
-                #if stderr:
-                #    emit('command_error', stderr.strip())
-
-                # Importante: Emitir 'command_completed' al finalizar el comando
-                #emit('command_completed', {'data': 'Comando completado'})
-            else:
-                self.handle_output('only python cli.py command can be executed from here.')
-                Ui.is_running = False
-                emit('command_completed', {'data': 'Comando completado'}, broadcast=True)
-        except Exception:
+        if not secure_command:
             self.handle_output('only python cli.py command can be executed from here.')
-            Ui.is_running = False
-            emit('command_completed', {'data': 'Comando completado'}, broadcast=True)
+            self._finish()
+            return
+
+        try:
+            # Errors go to the same output, so they show in the console
+            process = Popen(secure_command, stdout=PIPE, stderr=STDOUT, text=True, encoding='utf-8')
+            for output in process.stdout:  # send each line as it comes
+                self.handle_output(output)
+                l.log('ui', output)
+            process.wait()
+        except Exception as e:
+            self.handle_output(f'Command failed: {e}')
+        self._finish()

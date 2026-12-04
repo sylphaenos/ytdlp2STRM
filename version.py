@@ -1,9 +1,4 @@
-"""Single source of truth for the ytdlp2STRM application version.
-
-Bump this string on every release following SemVer (MAJOR.MINOR.PATCH):
-- MAJOR: incompatible / breaking changes.
-- MINOR: backwards-compatible new features.
-- PATCH: backwards-compatible bug fixes.
-"""
+"""The app version (MAJOR.MINOR.PATCH). Change it on every release:
+MAJOR for breaking changes, MINOR for new features, PATCH for bug fixes."""
 
 __version__ = "1.1.3"

@@ -3,52 +3,36 @@ import json
 import time
 import random
 import subprocess
-import threading
-import requests
 import re
 from datetime import datetime, timedelta
 from cachetools import TTLCache
-from urllib.parse import quote
 from utils.episode_numbering import (
     format_episode_title,
     extract_episode_number
 )
 from utils.sanitize import sanitize
 from utils import polite
+from utils.ytdlp_runner import YtdlpRunner, pause_between_batches, sleep_requests_args, wait_between_channels
 from utils.scan_cache import ScanCache, OLD_SKIP_DAYS, FAILED_SKIP_HOURS
-from utils.ytdlp_common import quality_height, format_selector, find_strm_path_for_video_id, read_strm_texts
+from utils.ytdlp_common import quality_height, format_selector, read_strm_texts
+from utils.nfo_update import find_strm_items, nfo_path_for, read_nfo_tag
 from utils.hls_manifest import make_master_playlist_absolute, make_media_playlist_absolute, filter_manifest
+from utils.storyboard_chapter_images import pick_storyboard, make_chapter_images
 from flask import stream_with_context, Response, send_file, redirect, request
-from clases.config import config as c
-from clases.worker import worker as w
-from clases.folders import folders as f
-from clases.nfo import nfo as n
-from clases.log import log as l
-from clases.jellyfin_notifier.jellyfin_notifier import JellyfinNotifier
+from core import config as c
+from core import folders as f
+from core import nfo as n
+from core import log as l
+from core.jellyfin_notifier import JellyfinNotifier
 
 recent_requests = TTLCache(maxsize=200, ttl=30)
 direct_stream_cache = TTLCache(maxsize=500, ttl=1800)
 DIRECT_CACHE_VERSION = "v4"
 
-## -- LOAD CONFIG AND CHANNELS FILES
-ytdlp2strm_config = c.config(
-    './config/config.json'
-).get_config()
-
-config = c.config(
-    './plugins/youtube/config.json'
-).get_config()
-
-channels = c.config(
-    config["channels_list_file"]
-).get_channels()
-
-
-def _config_bool(key, default):
-    """Read "True"/"False" (string or bool) values from the plugin config."""
-    if key not in config:
-        return default
-    return str(config[key]).strip().lower() in ("true", "1", "yes", "on")
+# Settings
+ytdlp2strm_config = c.Config(c.GENERAL_FILE).get_config()
+config = c.Config(c.plugin_config_file('youtube')).get_config()
+channels = c.Config(config["channels_list_file"]).get_channels()
 
 
 def _config_int(key, default):
@@ -66,17 +50,18 @@ cookie_value = config.get("cookie_value", "chrome")
 lang = config.get("lang", "en")
 episode_format = str(config.get("episode_format", "sequential")).lower()
 video_quality = str(config.get("video_quality", "best")).strip().lower()
-sponsorblock = _config_bool("sponsorblock", False)
+sponsorblock = c.get_bool(config, "sponsorblock")
 sponsorblock_cats = config.get("sponsorblock_cats", "sponsor")
 direct_stream_cache_hours = min(_config_int("direct_stream_cache_hours", 4), 5)
-direct_serve_media_playlist = _config_bool("direct_serve_media_playlist", False)
-proxy = config.get("proxy", False)
+direct_stream_cache_seconds = max(1, direct_stream_cache_hours) * 3600
+direct_serve_media_playlist = c.get_bool(config, "direct_serve_media_playlist")
+proxy = c.get_bool(config, "proxy")
 proxy_url = config.get("proxy_url", "")
 # Stop reading a channel's video list at the first video that already has an STRM
-stop_on_existing = _config_bool("stop_on_existing", False)
-# Random wait (in seconds) between channels. 0 and 0 = no wait.
-channel_delay_min = max(0, _config_int("channel_delay_min", 0))
-channel_delay_max = max(channel_delay_min, _config_int("channel_delay_max", 0))
+stop_on_existing = c.get_bool(config, "stop_on_existing")
+# Random wait (in seconds) between channels. 0 and 0 = no wait. Default 10 to 60.
+channel_delay_min = max(0, _config_int("channel_delay_min", 10))
+channel_delay_max = max(channel_delay_min, _config_int("channel_delay_max", 60))
 # Seconds yt-dlp waits between its requests when listing IDs. Also the base of the pause
 # between groups of videos being loaded (0 = no wait).
 try:
@@ -87,22 +72,21 @@ except (TypeError, ValueError):
 channel_info_refresh_days = max(1, _config_int("channel_info_refresh_days", 7))
 # Videos are loaded in small groups. Loading stops at the first video older than days_dateafter.
 DETAIL_BATCH_SIZE = 5
+# Where to save chapter images (cut from the YouTube storyboard, max 180p):
+#   "separate"  = <chapter_images_folder>/<video_id>/000.jpg (use a fast disk for the folder)
+#   "alongside" = <episode name>-chapters/000.jpg next to the episode's .strm file
+#   "off"       = no chapter images
+chapter_images_location = str(config.get("chapter_images_location", "separate")).strip().lower()
+if chapter_images_location not in ("separate", "alongside", "off"):
+    raise ValueError(f'chapter_images_location must be "separate", "alongside" or "off", found: {chapter_images_location!r}')
+chapter_images_folder = str(config.get("chapter_images_folder", "./chapter_images")).strip()
 scan_cache = ScanCache(os.path.join(media_folder, ".scan_cache.json"))
 
 source_platform = "youtube"
-host = ytdlp2strm_config['ytdlp2strm_host']
-port = ytdlp2strm_config['ytdlp2strm_port']
-
-if os.environ.get('AM_I_IN_A_DOCKER_CONTAINER', False):
-    port = os.environ.get('DOCKER_PORT', False)
-## -- END
+server_url = c.server_url(ytdlp2strm_config)
 
 
-## -- YT-DLP COMMAND HELPERS
-def get_video_quality_height():
-    return quality_height(video_quality)
-
-
+# yt-dlp command helpers
 def get_video_format_selector(default_selector='best'):
     return format_selector(video_quality, default_selector)
 
@@ -110,18 +94,15 @@ def get_video_format_selector(default_selector='best'):
 def get_single_file_format_selector():
     """Format for --get-url: one file with video+audio, so yt-dlp prints
     one URL only (a 'video+audio' selector prints two URLs)."""
-    max_height = get_video_quality_height()
+    max_height = quality_height(video_quality)
     if not max_height:
         return 'best'
     return f'best[height<={max_height}]/best'
 
 
 def _quality_cache_tag():
-    """Tag used in cache keys/filenames so changing video_quality in config
-    invalidates the previous direct-stream caches. Issue #119: without this,
-    a cached low-quality variant URL keeps being served until the TTL expires.
-    """
-    height = get_video_quality_height()
+    """Quality part of cache names. A new video_quality then does not use old cached playlists (#119)."""
+    height = quality_height(video_quality)
     return f"h{height}" if height else "best"
 
 
@@ -178,52 +159,16 @@ def add_common_args(command, language=True):
     return command
 
 
+_runner = YtdlpRunner("youtube", polite.GLOBAL)
+_cooling_down = _runner.cooling_down
+_cooldown_response = _runner.cooldown_response
+_extraction_failed = _runner.extraction_failed
+
 
 def run_ytdlp(args, language=True, op=None):
     """Run yt-dlp with cookies, proxy and (optional) language options.
-    Returns the output text.
-
-    op names the operation for cooldowns (for example "extract:<video id>").
-    While it, or the global cooldown, is active yt-dlp is not run and "" is returned.
-    When the output says YouTube asked us to slow down, a cooldown starts.
-    """
-    if _cooling_down(op):
-        l.log("youtube", f"[polite] {op or 'youtube'} is cooling down, yt-dlp not run")
-        return ""
-
-    command = add_common_args(['yt-dlp', *args], language=language)
-    output = w.worker(command).output() or ""
-
-    if polite.looks_rate_limited(output):
-        delay = polite.record_failure(op or polite.GLOBAL, base=30.0, cap=1800.0)
-        polite.record_failure(polite.GLOBAL, base=60.0, cap=1800.0)
-        l.log("youtube", f"[polite] YouTube asked us to slow down ({op or 'youtube'}). Cooling down {delay:.0f}s")
-    else:
-        polite.record_success(op or polite.GLOBAL)
-    return output
-
-
-def _cooling_down(op=None):
-    return polite.remaining(polite.GLOBAL) > 0 or bool(op and polite.remaining(op) > 0)
-
-
-def _cooldown_response(op):
-    """503 with Retry-After while `op` (or all of YouTube) is cooling down, else None."""
-    wait = max(polite.remaining(op), polite.remaining(polite.GLOBAL))
-    if wait <= 0:
-        return None
-    return ("YouTube is rate limiting us. Try again later.", 503,
-            {"Retry-After": str(int(wait) + 1)})
-
-
-def _extraction_failed(op, message):
-    """Log a failed extraction. Start a cooldown so repeated requests do not retry at once.
-    Answer 503 if YouTube asked us to slow down, otherwise 404."""
-    l.log("youtube", message)
-    if _cooling_down(op):
-        return _cooldown_response(op)
-    polite.record_failure(op, base=30.0, cap=600.0)
-    return "Stream not found.", 404
+    Returns the output text."""
+    return _runner.run(add_common_args(['yt-dlp', *args], language=language), op)
 
 
 def is_audio_id(youtube_id):
@@ -242,10 +187,8 @@ def first_url(output):
          if line.strip().startswith('http')),
         None
     )
-## -- END
 
 
-## -- YOUTUBE CLASS
 class Youtube:
     def __init__(self, channel=None):
         self.channel = channel
@@ -258,13 +201,7 @@ class Youtube:
 
     @staticmethod
     def _normalize_yt_url(url):
-        """Force youtube.com / m.youtube.com URLs to www.youtube.com.
-
-        Issue #101: yt-dlp returns 'HTTP Error 400: Bad Request' on the tab
-        extractor for some channels when the URL lacks 'www.' (e.g.
-        'https://youtube.com/@mkbhd'). Mobile and bare hosts are coerced to
-        the canonical www host so the API call succeeds.
-        """
+        """Use www.youtube.com. Without 'www.' yt-dlp gives HTTP 400 for some channels (#101)."""
         if not url:
             return url
         return re.sub(
@@ -337,7 +274,7 @@ class Youtube:
             entry = entry[len('extractaudio-'):]
 
         if entry.startswith('keyword-'):
-            return self.get_keyword_audios() if audio else self.get_keyword_videos()
+            return self._fetch_videos(f'ytsearch{videos_limit}:["{self._keyword()}"]', audio=audio)
 
         if entry.startswith('list-'):
             self.channel_url = self._make_playlist_url(entry[len('list-'):])
@@ -347,8 +284,8 @@ class Youtube:
         self.load_channel_info()
 
         if self._is_playlist():
-            return self.get_list_audios() if audio else self.get_list_videos()
-        return self.get_channel_audios() if audio else self.get_channel_videos()
+            return self._fetch_videos(self.channel_url, audio=audio, playlist=True)
+        return self._fetch_videos(self._channel_tab_url(), audio=audio, use_dateafter=True)
 
     def _channel_tab_url(self):
         url = self.channel_url.rstrip('/')
@@ -370,6 +307,9 @@ class Youtube:
             'channel_id': self._playlist_id() if playlist else data.get('channel_id'),
             'uploader_id': sanitize(self.channel_name) if playlist else data.get('uploader_id'),
             'duration': data.get('duration'),
+            'chapters': data.get('chapters') or [],
+            # Seek-bar previews, used to make chapter images
+            'storyboard': pick_storyboard(data.get('formats')),
         }
 
     @staticmethod
@@ -428,7 +368,7 @@ class Youtube:
             '--playlist-start', '1',
             '--playlist-end', videos_limit,
             '--no-warnings',
-            *_sleep_requests_args(),
+            *sleep_requests_args(request_sleep_seconds),
             '--print', 'id',
             url
         ]
@@ -455,7 +395,7 @@ class Youtube:
         for start in range(0, len(ids), DETAIL_BATCH_SIZE):
             batch = ids[start:start + DETAIL_BATCH_SIZE]
             if start:
-                _pause_between_batches()
+                pause_between_batches(request_sleep_seconds)
             l.log("youtube", f'Loading videos {start + 1}-{start + len(batch)} of {len(ids)}...')
             args = [
                 '--compat-options', 'no-youtube-channel-redirect',
@@ -505,24 +445,6 @@ class Youtube:
 
         output = run_ytdlp(args, op=f'list:{url}')
         return [self._video_dict(data, audio, playlist) for data in self._parse_json_lines(output)]
-
-    def get_channel_videos(self):
-        return self._fetch_videos(self._channel_tab_url(), use_dateafter=True)
-
-    def get_channel_audios(self):
-        return self._fetch_videos(self._channel_tab_url(), audio=True, use_dateafter=True)
-
-    def get_list_videos(self):
-        return self._fetch_videos(self.channel_url, playlist=True)
-
-    def get_list_audios(self):
-        return self._fetch_videos(self.channel_url, audio=True, playlist=True)
-
-    def get_keyword_videos(self):
-        return self._fetch_videos(f'ytsearch{videos_limit}:["{self._keyword()}"]')
-
-    def get_keyword_audios(self):
-        return self._fetch_videos(f'ytsearch{videos_limit}:["{self._keyword()}"]', audio=True)
 
     def get_channel_name(self):
         # Playlist: playlist title. Channel: uploader (friendly name) first,
@@ -620,14 +542,12 @@ class Youtube:
             "poster": poster
         }
 
-## -- END
 
-## -- DIRECT STREAM (HLS MANIFEST) HELPERS
+# Direct mode: serve the video's HLS playlist (.m3u8)
 def _make_direct_response(m3u8_content):
     response = Response(m3u8_content, content_type='application/vnd.apple.mpegurl; charset=utf-8')
     response.headers['Content-Disposition'] = 'inline; filename="index.m3u8"'
-    max_age_seconds = max(1, direct_stream_cache_hours) * 3600
-    response.headers['Cache-Control'] = f'public, max-age={max_age_seconds}'
+    response.headers['Cache-Control'] = f'public, max-age={direct_stream_cache_seconds}'
     response.headers['Accept-Ranges'] = 'bytes'
     response.headers['Access-Control-Allow-Origin'] = '*'
     response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
@@ -679,9 +599,6 @@ def _resolve_direct_m3u8(youtube_id):
         filtered_content,
         m3u8_url
     )
-    #l.log("youtube", "========== FILTERED HLS MANIFEST ==========")
-    #l.log("youtube", filtered_content)
-    #l.log("youtube", "========== END HLS MANIFEST ==========")
     if not direct_serve_media_playlist:
         return filtered_content
 
@@ -706,7 +623,7 @@ def filter_and_modify_bandwidth(m3u8_content, youtube_id=None):
     return filter_manifest(
         m3u8_content,
         lang,
-        get_video_quality_height(),
+        quality_height(video_quality),
         log=lambda message: l.log("youtube", message),
         youtube_id=youtube_id
     )
@@ -715,13 +632,10 @@ def filter_and_modify_bandwidth(m3u8_content, youtube_id=None):
 def _is_direct_stream_cache_valid(cache_path):
     if not os.path.isfile(cache_path):
         return False
-    max_age_seconds = max(1, direct_stream_cache_hours) * 3600
-    return (time.time() - os.path.getmtime(cache_path)) < max_age_seconds
+    return (time.time() - os.path.getmtime(cache_path)) < direct_stream_cache_seconds
 
 
 def _direct_stream_cache_path(youtube_id):
-    # Issue #119: include the quality tag in the filename so changing
-    # video_quality in config invalidates previously-cached variant URLs.
     return os.path.join(media_folder, ".direct_cache", f"{youtube_id}.{lang}.{_quality_cache_tag()}.{DIRECT_CACHE_VERSION}.m3u8")
 
 def _cleanup_direct_cache():
@@ -729,12 +643,11 @@ def _cleanup_direct_cache():
     cache_dir = os.path.join(media_folder, ".direct_cache")
     if not os.path.isdir(cache_dir):
         return
-    max_age_seconds = max(1, direct_stream_cache_hours) * 3600
     now = time.time()
     for name in os.listdir(cache_dir):
         path = os.path.join(cache_dir, name)
         try:
-            if os.path.isfile(path) and now - os.path.getmtime(path) > max_age_seconds:
+            if os.path.isfile(path) and now - os.path.getmtime(path) > direct_stream_cache_seconds:
                 os.remove(path)
         except OSError:
             pass
@@ -763,15 +676,7 @@ def _load_direct_stream(youtube_id):
     return None
 
 
-
-## -- END
-
-
-## -- STRM HELPERS
-def video_id_exists_in_content(media_folder, video_id):
-    return find_strm_path_for_video_id(media_folder, video_id) is not None
-
-
+# .strm and .nfo files
 def parse_youtube_video(video):
     """Return clean metadata for one video, or None if unusable."""
     video_id = video.get('id')
@@ -782,8 +687,7 @@ def parse_youtube_video(video):
         l.log("youtube", f"Skipping {video_id}: invalid upload date '{video.get('upload_date')}'")
         return None
 
-    # Issue #111: expose duration in the NFO so Jellyfin/Emby
-    # can show content length without having to play the video.
+    # Duration goes in the NFO, so Jellyfin/Emby show it before playing (#111)
     try:
         duration_seconds = int(float(video.get('duration') or 0))
     except (TypeError, ValueError):
@@ -798,31 +702,69 @@ def parse_youtube_video(video):
         "year": date.year,
         "duration_seconds": duration_seconds or "",
         "runtime": max(1, (duration_seconds + 59) // 60) if duration_seconds else "",
+        # (start seconds, title, chapter number), for seek-bar chapters.
+        # The number is the position in yt-dlp's list: it names the chapter image file.
+        "chapters": [
+            (int(c.get('start_time') or 0), c['title'], number)
+            for number, c in enumerate(video.get('chapters') or [])
+            if isinstance(c, dict) and c.get('title')
+        ],
+        "storyboard": video.get('storyboard'),
     }
 
 
+def _chapter_image_folder(video_id, strm_path):
+    """Folder of the chapter images of a video, or None when there are none."""
+    if is_audio_id(video_id):
+        return None  # audio files need no images
+    if chapter_images_location == "alongside":
+        return os.path.abspath(os.path.splitext(strm_path)[0] + "-chapters")  # next to the episode
+    if chapter_images_location == "separate":
+        return os.path.abspath(os.path.join(chapter_images_folder, video_id))
+    return None
+
+
+def _make_chapter_images(metadata, strm_path):
+    """Save the chapter images of a video. Safe to call again: it only makes the missing ones."""
+    video_id = metadata["video_id"]
+    image_folder = _chapter_image_folder(video_id, strm_path)
+    if not image_folder or not metadata["chapters"] or not metadata.get("storyboard"):
+        return
+    if os.path.isdir(image_folder) and len(os.listdir(image_folder)) >= len(metadata["chapters"]):
+        return
+    if _cooling_down():
+        return
+    l.log("youtube", f"Making chapter images for {video_id}")
+    try:
+        make_chapter_images(
+            metadata["storyboard"],
+            metadata["chapters"],
+            metadata["duration_seconds"] or 0,
+            image_folder,
+            op="youtube-chapters:sheets",
+            global_key=polite.GLOBAL,
+            log=lambda message: l.log("youtube", message),
+            sleep_seconds=request_sleep_seconds,
+            proxies=requests_proxies(),
+        )
+    except Exception as e:
+        l.log("youtube", f"Could not make chapter images for {video_id}: {e}")
+
+
 def _channel_folder_name(video):
-    channel_id = video.get('channel_id')
-    name = (video.get('uploader_id') or str(channel_id)).replace('/user/', '@').replace('/streams', '')
-    # Keep an existing "Name [ID]" folder so old videos are not added again
-    old_name = sanitize(f"{name} [{channel_id}]")
-    if os.path.isdir(os.path.join(media_folder, old_name)):
-        return old_name
-    return sanitize(name)
+    name = video.get('uploader_id') or str(video.get('channel_id'))
+    return sanitize(name.replace('/user/', '@').replace('/streams', ''))
 
 def _strm_content(method, video_id):
-    # In `iframe` mode the STRM points directly to the public YouTube
-    # watch URL, so players that support web/iframe playback (or the
-    # user's external app) can resolve it natively without going
-    # through ytdlp2STRM.
+    # iframe mode: the STRM has the normal YouTube URL, so the player opens it without this server
     if method == 'iframe':
         return _watch_url(video_id)
-    return f'http://{host}:{port}/{source_platform}/{method}/{video_id}'
+    return f'{server_url}/{source_platform}/{method}/{video_id}'
 
 
 def _prepare_channel_folder(yt, channel_path, channel_id):
     """Create the channel folder and write tvshow.nfo."""
-    f.folders().make_clean_folder(channel_path, False, ytdlp2strm_config)
+    f.Folders().make_clean_folder(channel_path, False, ytdlp2strm_config)
 
     if yt.channel_url:
         info = yt
@@ -835,7 +777,7 @@ def _prepare_channel_folder(yt, channel_path, channel_id):
         info.channel_url = f'https://www.youtube.com/channel/{channel_id}'
         info.load_channel_info()
 
-    n.nfo(
+    n.Nfo(
         "tvshow",
         channel_path,
         {
@@ -848,18 +790,6 @@ def _prepare_channel_folder(yt, channel_path, channel_id):
             "studio": "YouTube"
         }
     ).make_nfo()
-## -- END
-
-
-def _sleep_requests_args():
-    return ['--sleep-requests', str(request_sleep_seconds)] if request_sleep_seconds > 0 else []
-
-
-def _pause_between_batches():
-    """Short random pause between groups of videos. Not inside one video: yt-dlp
-    would then sleep before each of its many requests and a group takes minutes."""
-    if request_sleep_seconds > 0:
-        time.sleep(random.uniform(1, 3) * request_sleep_seconds)
 
 
 def _only_videos_before_first_existing(videos):
@@ -881,16 +811,118 @@ def _only_videos_before_first_existing(videos):
     return new_videos
 
 
-def _wait_between_channels():
-    if channel_delay_max <= 0:
-        return
-    delay = random.uniform(channel_delay_min, channel_delay_max)
-    l.log("youtube", f'Waiting {delay:.1f}s before the next channel...')
-    time.sleep(delay)
+def _episode_nfo_data(metadata, item_name, channel_id, episode_number, strm_path=None):
+    # Chapters get the path of their image. The image may not exist (no storyboard, or
+    # the download failed), so a reader must check that the file exists.
+    image_folder = _chapter_image_folder(metadata["video_id"], strm_path) if strm_path else None
+    chapters = [
+        (start, chapter_title, os.path.join(image_folder, f"{number:03d}.jpg") if image_folder else "")
+        for start, chapter_title, number in metadata["chapters"]
+    ]
+    return {
+        "item_name": item_name,
+        "title": sanitize(metadata["video_name"]),
+        "sorttitle": item_name,
+        "originaltitle": metadata["video_name"],
+        "upload_date": metadata["upload_date"],
+        "year": metadata["year"],
+        "aired": metadata["upload_date"],
+        # Time the file was added to the library, not the release date
+        "dateadded": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        "studio": "YouTube",
+        "channel": channel_id,
+        "uniqueid": metadata["video_id"],
+        "uniqueid_type": "youtube",
+        "duration_seconds": metadata["duration_seconds"],
+        "runtime": metadata["runtime"],
+        "plot": metadata["description"].replace('\n', ' <br/>\n '),
+        "season": str(metadata["year"]),
+        "episode": episode_number,
+        "preview": metadata["thumbnail"],
+        "chapters": chapters
+    }
 
 
-## -- MANDATORY TO_STRM FUNCTION
+def _parse_strm(text):
+    """Video ID (with '-audio' for audio STRMs) from the text of a YouTube STRM, or None."""
+    match = (
+        re.search(r'youtube\.com/watch\?v=([\w-]{11})', text)  # iframe mode
+        or re.search(rf'/{source_platform}/[^/]+/([\w-]{{11}}(?:-audio)?)$', text)
+    )
+    return match.group(1) if match else None
+
+
+def _rewrite_episode_nfo(data, video_id, strm_path):
+    """Write the NFO of an existing STRM again, at the same path.
+    Keep its dateadded and channel (a playlist folder uses the playlist ID as channel)."""
+    metadata = parse_youtube_video({**data, 'id': video_id, 'storyboard': pick_storyboard(data.get('formats'))})
+    if not metadata:
+        return False
+    item_name = os.path.splitext(os.path.basename(strm_path))[0]
+    nfo_path = nfo_path_for(strm_path)
+    channel_id = read_nfo_tag(nfo_path, "channel") or data.get('channel_id')
+    nfo_data = _episode_nfo_data(metadata, item_name, channel_id, extract_episode_number(item_name), strm_path)
+    old_dateadded = read_nfo_tag(nfo_path, "dateadded")
+    if old_dateadded:
+        nfo_data["dateadded"] = old_dateadded
+    n.Nfo("episode", os.path.dirname(strm_path), nfo_data).make_nfo(overwrite=True)
+    _make_chapter_images(metadata, strm_path)  # only makes the missing ones
+    return True
+
+
+def update_nfos():
+    """nfo mode: write the NFO again for every video that has an STRM.
+    Makes no new STRM files. Downloads missing episode images."""
+    items = find_strm_items(media_folder, _parse_strm)
+    l.log("youtube", f"[nfo] Found {len(items)} YouTube STRM files to update")
+
+    # Group by channel folder, so each channel uses its own cooldown name
+    by_folder = {}
+    for strm_path, video_id in items:
+        folder = os.path.relpath(strm_path, media_folder).split(os.sep)[0]
+        by_folder.setdefault(folder, []).append((strm_path, video_id))
+
+    updated = 0
+    for index, (folder, group) in enumerate(by_folder.items()):
+        if polite.remaining(polite.GLOBAL) > 0:
+            l.log("youtube", "[nfo] YouTube is rate limiting us. Stopped, run it again later.")
+            break
+        if index:
+            wait_between_channels("youtube", channel_delay_min, channel_delay_max)
+        l.log("youtube", f"[nfo] Channel {folder}: {len(group)} videos")
+        op = f"nfo:{folder}"
+        for start in range(0, len(group), DETAIL_BATCH_SIZE):
+            batch = group[start:start + DETAIL_BATCH_SIZE]
+            if start:
+                pause_between_batches(request_sleep_seconds)
+            output = run_ytdlp([
+                '--no-warnings',
+                '--ignore-errors',
+                '--dump-json',
+                *[_watch_url(base_video_id(video_id)) for _, video_id in batch]
+            ], op=op)
+            if _cooling_down(op):
+                l.log("youtube", f"[nfo] {folder} is cooling down, rest of the channel skipped")
+                break
+            found = {data['id']: data for data in Youtube._parse_json_lines(output)}
+            for strm_path, video_id in batch:
+                data = found.get(base_video_id(video_id))
+                if not data:
+                    l.log("youtube", f"[nfo] {video_id} not found (deleted or private?), NFO kept")
+                elif _rewrite_episode_nfo(data, video_id, strm_path):
+                    updated += 1
+
+    l.log("youtube", f"[nfo] Done, {updated} NFO files updated")
+    jellyfin_notifier = JellyfinNotifier(config)
+    if updated and jellyfin_notifier.enabled:
+        jellyfin_notifier.notify_new_content(media_folder)
+    return True
+
+
+# Every plugin must have to_strm(method)
 def to_strm(method):
+    if method == 'nfo':
+        return update_nfos()
     use_mmdd = episode_format == 'mmdd'
     use_yyyymmdd = episode_format == 'yyyymmdd'
     jellyfin_notifier = JellyfinNotifier(config)
@@ -903,7 +935,7 @@ def to_strm(method):
             l.log("youtube", "[polite] YouTube is rate limiting us. Scan stopped, it will run again later.")
             break
         if index:
-            _wait_between_channels()
+            wait_between_channels("youtube", channel_delay_min, channel_delay_max)
         l.log("youtube", " --------------- ")
         l.log("youtube", f'Working {youtube_channel}...')
         yt = Youtube(youtube_channel)
@@ -958,23 +990,19 @@ def to_strm(method):
                 _prepare_channel_folder(yt, channel_path, channel_id)
                 prepared_folders.add(channel_folder)
 
-            # Check first whether this video already has an STRM somewhere
-            # in the channel folder. If it does, reuse the EXISTING file path
-            # (with its original episode number and title). Otherwise a renamed
-            # YouTube title or an incremented episode counter would generate
-            # duplicate .nfo/.png files under a non-existent STRM.
+            # Skip a video that already has an STRM anywhere in the channel folder.
+            # A changed title or episode number would otherwise make duplicate files.
             if channel_path not in strm_texts:
                 strm_texts[channel_path] = read_strm_texts(channel_path)
             if any(video_id in text for text in strm_texts[channel_path]):
                 l.log("youtube", f'Video {video_id} already exists in {channel_path}')
                 continue
 
-            # Create season folder based on video year (BEFORE creating NFO)
+            # One season folder per year
             season_folder = f"Season {year}"
             season_path = f"{channel_path}/{season_folder}"
             os.makedirs(season_path, exist_ok=True)
 
-            # Format title with episode number (only for NEW videos)
             formatted_title = format_episode_title(
                 video_name,
                 season_path,
@@ -984,43 +1012,21 @@ def to_strm(method):
             )
             episode_number = extract_episode_number(formatted_title)
 
-            # NFO, PNG and STRM must share the same base name so
-            # Jellyfin/Emby match them to the same episode.
+            # NFO, PNG and STRM need the same name, so Jellyfin/Emby see one episode
             item_name = sanitize(formatted_title)
             file_path = f"{season_path}/{item_name}.strm"
 
-            ## -- BUILD VIDEO NFO FILE
-            n.nfo(
+            n.Nfo(
                 "episode",
                 season_path,
-                {
-                    "item_name": item_name,
-                    "title": sanitize(video_name),
-                    "sorttitle": item_name,
-                    "originaltitle": video_name,
-                    "upload_date": upload_date,
-                    "year": year,
-                    "aired": upload_date,
-                    # Time the file was added to the library, not the release date
-                    "dateadded": datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    "studio": "YouTube",
-                    "channel": channel_id,
-                    "uniqueid": video_id,
-                    "uniqueid_type": "youtube",
-                    "duration_seconds": metadata["duration_seconds"],
-                    "runtime": metadata["runtime"],
-                    "plot": metadata["description"].replace('\n', ' <br/>\n '),
-                    "season": str(year),
-                    "episode": episode_number,
-                    "preview": metadata["thumbnail"]
-                }
+                _episode_nfo_data(metadata, item_name, channel_id, episode_number, file_path)
             ).make_nfo()
-            ## -- END
 
             if not os.path.isfile(file_path):
-                f.folders().write_file(file_path, _strm_content(method, video_id))
+                f.Folders().write_file(file_path, _strm_content(method, video_id))
                 new_files += 1
             strm_texts[channel_path].append(_strm_content(method, video_id))
+            _make_chapter_images(metadata, file_path)
 
         # Notify Jellyfin/Emby only when this channel has new videos
         if new_files and jellyfin_notifier.enabled:
@@ -1029,10 +1035,9 @@ def to_strm(method):
                 break  # one library scan is enough
 
     return True
-## -- END
 
 
-## -- PLAYBACK ROUTES
+# Playback (called by routes.py)
 def direct(youtube_id, remote_addr):
     cache_key = f"{remote_addr}_{youtube_id}"
     if cache_key not in recent_requests:
@@ -1065,8 +1070,7 @@ def direct(youtube_id, remote_addr):
     if cached_stream:
         return _make_direct_response(cached_stream)
 
-    # Cooling down after a failure or a 429/503: answer 503 + Retry-After
-    # and do not run yt-dlp again.
+    # Cooling down after a failure or "slow down": answer 503 and do not run yt-dlp
     blocked = _cooldown_response(op)
     if blocked:
         return blocked
@@ -1099,7 +1103,6 @@ def bridge(youtube_id):
     if blocked:
         return blocked
 
-    # Get info for duration and size
     duration = None
     file_size = None
     try:
@@ -1113,7 +1116,7 @@ def bridge(youtube_id):
     except Exception as e:
         l.log("youtube", f"Error getting info: {e}")
 
-    # Parse Range header
+    # A player that seeks asks for a byte range
     range_header = request.headers.get('Range')
     byte_start = 0
     byte_end = None
@@ -1124,7 +1127,7 @@ def bridge(youtube_id):
             byte_start = int(start_str)
             byte_end = int(end_str) if end_str else file_size - 1
 
-    # Calculate start time for yt-dlp
+    # Turn the byte position into a time for yt-dlp
     start_time = 0
     if byte_start > 0 and file_size and duration:
         start_time = (byte_start / file_size) * duration
@@ -1158,9 +1161,7 @@ def bridge(youtube_id):
 
     response = Response(stream_with_context(generate()), mimetype="video/mp4")
     response.headers['Accept-Ranges'] = 'bytes'
-    # No Content-Length: yt-dlp output size is only an estimate, and a seek
-    # starts from a time offset, not an exact byte. A wrong Content-Length
-    # makes players stop early or fail. The stream is sent chunked instead.
+    # No Content-Length: the size is only a guess, and a wrong one makes players stop early
     if file_size and byte_end is not None:
         response.status_code = 206
         response.headers['Content-Range'] = f'bytes {byte_start}-{byte_end}/{file_size}'
@@ -1181,7 +1182,7 @@ def download(youtube_id):
         '-o', os.path.join(temp_dir, '%(title)s.%(ext)s'),
         '--restrict-filenames',
         '--no-warnings',
-        # Print the final file path after download (and merge/move)
+        # Print the path of the finished file
         '--no-simulate',
         '--print', 'after_move:filepath',
     ]
@@ -1197,5 +1198,3 @@ def download(youtube_id):
         return "Download failed.", 500
 
     return send_file(file_path)
-## -- END
-

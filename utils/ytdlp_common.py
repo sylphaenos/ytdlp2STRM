@@ -35,6 +35,11 @@ def find_strm_path_for_video_id(media_folder, video_id):
     return None
 
 
+def video_id_exists_in_content(media_folder, video_id):
+    """True when a .strm file under media_folder references video_id."""
+    return find_strm_path_for_video_id(media_folder, video_id) is not None
+
+
 def read_strm_texts(folder):
     """Text of every .strm file under folder. Read once, then check many IDs in memory."""
     texts = []

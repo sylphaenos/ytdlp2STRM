@@ -1,4 +1,4 @@
-run_block = false;
+let run_block = false;
 document.addEventListener('DOMContentLoaded', function() {
 
     const terminal = document.getElementById('terminal');
@@ -20,17 +20,13 @@ document.addEventListener('DOMContentLoaded', function() {
     }
     
     if(typeof io === 'undefined') {
-        showTerminalContent('Socket.IO no está disponible. No se puede cargar la consola web.');
+        showTerminalContent('Socket.IO is not available. The web console cannot load.');
         return;
     }
     
     const socket = io.connect(location.protocol + '//' + document.domain + ':' + location.port);
-   
-
-    //listener
 
     terminal.addEventListener('click', function() {
-        // Asegurarte de que este es tu selector correcto para el input.
         const input = document.querySelector('#terminal .input-line input');
         if(input) {
             input.focus({ preventScroll: true });
@@ -43,19 +39,19 @@ document.addEventListener('DOMContentLoaded', function() {
           const mediaName = this.getAttribute('data-media-name');
           const command = `python cli.py --media ${mediaName} --params direct`;
           
-          // Remover el input si existe antes de ejecutar
+          // Remove the input before running
           const existingInput = document.querySelector('#terminal .input-line');
           if(existingInput) {
             existingInput.remove();
           }
           
-          // Hacer scroll hacia el CLI
+          // Scroll to the CLI
           const cliSection = document.getElementById('terminal');
           if(cliSection) {
             cliSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
           }
           
-          // Emitir el comando directamente
+          // Send the command
           addLine(command, true);
           socket.emit('execute_command', command);
         }else{
@@ -64,12 +60,10 @@ document.addEventListener('DOMContentLoaded', function() {
       });
     });
 
-    // Función para hacer scroll al final del terminal
     function scrollToBottom() {
         terminal.scrollTop = terminal.scrollHeight;
     }
 
-    // Función modificada para agregar líneas de texto al terminal
     function addLine(text, isCommand=false) {
         const codeElement = terminal.querySelector('code');
         if(isCommand) {
@@ -77,12 +71,11 @@ document.addEventListener('DOMContentLoaded', function() {
         } else {
             codeElement.textContent += text + '\n';
         }
-        
-        // Realiza el scroll automático después de cada agregación
+
         scrollToBottom();
     }
     
-    // Función para gestionar la entrada de comandos
+    // The input line where you type a command
     function handleCommandInput() {
         const codeElement = terminal.querySelector('code');
         const inputLine = document.createElement('div');
@@ -98,40 +91,34 @@ document.addEventListener('DOMContentLoaded', function() {
         inputLine.appendChild(input);
         terminal.appendChild(inputLine);
         
-        // Hacer focus sin scroll automático
+        // Focus without scrolling
         input.focus({ preventScroll: true });
         
         input.addEventListener('keydown', function(event) {
             if(event.key === 'Enter' && input.value.trim() !== '') {
                 const command = input.value.trim();
-                addLine(command, true); // Refleja el comando en el terminal
+                addLine(command, true); // Show the command in the terminal
                 socket.emit('execute_command', command);
-                inputLine.remove(); // Asegúrate de remover el inputLine
+                inputLine.remove();
             }
         });
     }
 
-    // Escuchadores de eventos (listeners) de Socket.IO
-    
-    socket.on('connect', function() {
-        // El servidor enviará el estado de ejecución, esperamos a recibirlo
-    });
-
     socket.on('connect_error', function() {
-        showTerminalContent('No se pudo conectar con Socket.IO. Revisa el servicio backend.');
+        showTerminalContent('Could not connect to the server. Check that ytdlp2STRM is running.');
     });
 
     socket.on('execution_status', function(data) {
         statusReceived = true;
-        // Ocultar skeleton y mostrar contenido real
+        // Hide the placeholder, show the real content
         showTerminalContent();
         
-        // Sincronizar el estado de ejecución con el servidor
+        // Sync the run state with the server
         run_block = data.is_running;
         
-        // Solo crear el input si no hay ejecución en curso
+        // Create the input only when nothing is running
         if(!run_block) {
-            // Remover input existente si lo hay
+            // Remove the old input
             const existingInput = document.querySelector('#terminal .input-line');
             if(existingInput) {
                 existingInput.remove();
@@ -139,20 +126,20 @@ document.addEventListener('DOMContentLoaded', function() {
             handleCommandInput();
         }
         
-        // Hacer scroll al final después de cargar el historial
+        // Scroll to the end after loading the history
         setTimeout(scrollToBottom, 100);
     });
 
     setTimeout(function() {
         if(!statusReceived) {
-            showTerminalContent('No se recibió el estado de la consola web.');
+            showTerminalContent('The web console state was not received.');
         }
     }, 5000);
 
     socket.on('execution_started', function() {
-        // Marcar que hay una ejecución en curso
+        // A run is in progress
         run_block = true;
-        // Remover el input si existe
+        // Remove the input
         const existingInput = document.querySelector('#terminal .input-line');
         if(existingInput) {
             existingInput.remove();
@@ -160,20 +147,20 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     socket.on('command_output', function(msg) {
-        addLine(msg, false); // Asegúrate de que 'msg' sea el mensaje en sí, sin envoltura {}
+        addLine(msg, false);
     });
     
-    // Escucha para cuando un comando ha finalizado
+    // A command has finished
     socket.on('command_completed', function() {
         run_block = false;
-        // Remover input existente si lo hay antes de crear uno nuevo
+        // Remove the old input before creating a new one
         const existingInput = document.querySelector('#terminal .input-line');
         if(existingInput) {
             existingInput.remove();
         }
-        handleCommandInput(); // Asegura que el input se vuelva a crear y esté listo para el siguiente comando
+        handleCommandInput(); // Create the input again, ready for the next command
         
-        // Hacer scroll al final
+        // Scroll to the end
         setTimeout(scrollToBottom, 50);
     });
 });

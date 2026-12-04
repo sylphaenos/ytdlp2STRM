@@ -119,20 +119,21 @@ def looks_rate_limited(text):
     return bool(_RATE_LIMIT_RE.search("\n".join(lines)))
 
 
-def polite_get(url, op, timeout=15, retries=2, max_wait=10, **kwargs):
-    """requests.get that respects 429/5xx and Retry-After.
+def polite_request(method, url, op, timeout=15, retries=2, max_wait=10, global_key=GLOBAL, **kwargs):
+    """requests.request that respects 429/5xx and Retry-After.
 
+    global_key is the platform cooldown shared by all its requests (None: only `op` counts).
     Returns the response, or None when `op` is cooling down or the request failed.
     A short wait (up to max_wait seconds) is done here, then it tries again, up to
     `retries` times. A longer wait is not done here: it becomes a cooldown for `op`.
     A response with another status (404, 403, ...) is returned as it is.
     """
-    if remaining(op) > 0 or remaining(GLOBAL) > 0:
+    if remaining(op) > 0 or (global_key and remaining(global_key) > 0):
         return None
 
     for attempt in range(retries + 1):
         try:
-            response = requests.get(url, timeout=timeout, **kwargs)
+            response = requests.request(method, url, timeout=timeout, **kwargs)
         except requests.RequestException:
             response = None
 
@@ -145,10 +146,14 @@ def polite_get(url, op, timeout=15, retries=2, max_wait=10, **kwargs):
             if response is not None else None
         )
         delay = record_failure(op, retry_after)
-        if response is not None and response.status_code in (429, 503):
-            record_failure(GLOBAL, retry_after, base=60.0, cap=1800.0)
+        if global_key and response is not None and response.status_code in (429, 503):
+            record_failure(global_key, retry_after, base=60.0, cap=1800.0)
 
         if attempt == retries or delay > max_wait:
             return None
         time.sleep(delay)
     return None
+
+
+def polite_get(url, op, **kwargs):
+    return polite_request("GET", url, op, **kwargs)

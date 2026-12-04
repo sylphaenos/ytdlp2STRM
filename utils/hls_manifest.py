@@ -4,7 +4,7 @@ from urllib.parse import urljoin
 
 
 def lang_matches(lang_a, lang_b):
-    # Handle "en" vs "en-US" in either direction
+    # "en" matches "en-US", and the other way round
     return lang_a.startswith(lang_b) or lang_b.startswith(lang_a)
 
 
@@ -53,20 +53,27 @@ def make_media_playlist_absolute(m3u8_content, playlist_url):
     return "\n".join(absolute_lines) + "\n"
 
 
+def _best_variant(variants, pred):
+    candidates = [v for v in variants if pred(v)]
+    return max(candidates, key=lambda v: v['bandwidth']) if candidates else None
+
+
 def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
-    """Keep one video variant and the audio track for `lang`.
+    """Keep one video variant and its audio rendition for `lang`.
 
     - lang: preferred audio language ("en", "en-US", ...). Empty = keep all tracks.
     - max_height: max video height, or None for the best quality.
     - log: optional function that takes one message.
+
+    Variant details (CODECS, RESOLUTION, ...) are kept as they are, so players
+    can decide correctly if they can play it directly.
     """
     log = log or (lambda message: None)
     lines = m3u8_content.splitlines()
 
-    # Issue #110 / PR #115: YouTube auto-dubbed videos expose per-language
-    # variants in the HLS manifest via YT-EXT-AUDIO-CONTENT-ID (e.g. "en-US.3").
-    # When at least one stream declares a language, prefer streams matching the
-    # configured `lang`; otherwise keep the pure highest-bandwidth logic.
+    # Dubbed videos have one variant per language, marked with
+    # YT-EXT-AUDIO-CONTENT-ID (e.g. "en-US.3"). If any variant has a language,
+    # prefer `lang`. Otherwise just take the highest bandwidth (#110).
     yt_audio_lang_re = re.compile(r'YT-EXT-AUDIO-CONTENT-ID="([^."]+)')
     audio_group_re = re.compile(r'\bAUDIO="([^"]+)"')
     group_id_re = re.compile(r'\bGROUP-ID="([^"]+)"')
@@ -91,6 +98,11 @@ def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
         elif line.startswith("#EXT-X-MEDIA:"):
             media_lines.append(line)
 
+    if not variants:
+        # Audio only, or YouTube changed the format: return it unchanged
+        log("[direct-manifest] no #EXT-X-STREAM-INF in manifest; returning original")
+        return m3u8_content.rstrip("\n") + "\n"
+
     has_lang = bool(lang and lang.strip())
     sel_by_lang = has_lang and any(v['lang'] for v in variants)
 
@@ -100,15 +112,13 @@ def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
     def lang_ok(v):
         return not sel_by_lang or (v['lang'] and lang_matches(lang, v['lang']))
 
-    # Pick the highest bandwidth variant. If the filters reject everything
-    # (e.g. the configured lang is not in the manifest), relax them step by
-    # step so playback is not broken.
-    best = None
-    for check in (lambda v: lang_ok(v) and quality_ok(v), quality_ok, lambda v: True):
-        candidates = [v for v in variants if check(v)]
-        if candidates:
-            best = max(candidates, key=lambda v: v['bandwidth'])
-            break
+    # Best variant that matches language and quality. Then quality only
+    # (a quality limit matters more), then anything.
+    best = _best_variant(variants, lambda v: lang_ok(v) and quality_ok(v))
+    if best is None:
+        best = _best_variant(variants, quality_ok)
+    if best is None:
+        best = _best_variant(variants, lambda v: True)
 
     best_video_info = best['info'] if best else None
     best_video_url = best['url'] if best else None
@@ -118,8 +128,7 @@ def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
     if audio_group_match:
         selected_audio_group = audio_group_match.group(1)
 
-        # Preserve every audio rendition belonging to the selected
-        # video variant's audio group.
+        # Keep the audio tracks of the chosen variant's audio group
         selected_media_lines = [
             line for line in media_lines
             if (
@@ -128,69 +137,57 @@ def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
             )
         ]
     else:
-        # If no audio group is declared, preserve the original
-        # media declarations instead of removing them.
+        # No audio group: keep all audio tracks
         selected_media_lines = media_lines
 
-    # Prefer the configured language as the default HLS audio rendition.
-    if selected_media_lines and lang and lang.strip():
-        matching_audio = []
-
-        for idx, line in enumerate(selected_media_lines):
-            language_match = media_lang_re.search(line)
-            if language_match and lang_matches(lang, language_match.group(1)):
-                matching_audio.append((idx, line))
-
-        if not matching_audio:
-            # No track in `lang`: use the original track
-            matching_audio = [(i, ln) for i, ln in enumerate(selected_media_lines)
-                              if re.search(r'\bNAME="[^"]*original', ln, re.I)]
-
-        if matching_audio:
-            # Prefer the original audio rendition when available.
-            preferred = next(
-                (
-                    item for item in matching_audio
-                    if re.search(r'\bNAME="[^"]*original', item[1], re.I)
-                ),
-                matching_audio[0]
+    # Choose the default audio track (the original one if there is a choice)
+    preferred_idx = None
+    if selected_media_lines and has_lang:
+        matching = [
+            i for i, line in enumerate(selected_media_lines)
+            if (m := media_lang_re.search(line)) and lang_matches(lang, m.group(1))
+        ]
+        if not matching:
+            # No track in `lang`: use the original track(s)
+            matching = [
+                i for i, line in enumerate(selected_media_lines)
+                if re.search(r'\bNAME="[^"]*original', line, re.I)
+            ]
+        if matching:
+            preferred_idx = next(
+                (i for i in matching
+                 if re.search(r'\bNAME="[^"]*original', selected_media_lines[i], re.I)),
+                matching[0],
             )
+            log(f"[direct-manifest] default audio: {selected_media_lines[preferred_idx]}")
 
-            preferred_idx = preferred[0]
-            updated_media = []
-
-            for idx, line in enumerate(selected_media_lines):
-                default_value = 'YES' if idx == preferred_idx else 'NO'
-
-                if re.search(r'\bDEFAULT=', line):
-                    line = re.sub(
-                        r'\bDEFAULT=(YES|NO)',
-                        f'DEFAULT={default_value}',
-                        line,
-                        count=1
-                    )
-                else:
-                    line += f',DEFAULT={default_value}'
-
-                if idx == preferred_idx and not re.search(r'\bAUTOSELECT=', line):
-                    line += ',AUTOSELECT=YES'
-
-                updated_media.append(line)
-
-            selected_media_lines = [updated_media[preferred_idx]]
-
-            log(f"[direct-manifest] default audio: {preferred[1]}"
-            )
+    if preferred_idx is not None:
+        # Keep only the chosen track, marked as default
+        chosen = selected_media_lines[preferred_idx]
+        if re.search(r'\bDEFAULT=', chosen):
+            chosen = re.sub(r'\bDEFAULT=(YES|NO)', 'DEFAULT=YES', chosen, count=1)
+        else:
+            chosen += ',DEFAULT=YES'
+        if not re.search(r'\bAUTOSELECT=', chosen):
+            chosen += ',AUTOSELECT=YES'
+        selected_media_lines = [chosen]
 
     if youtube_id:
         selected_bandwidth = best['bandwidth'] if best else 0
         log(f"[direct-manifest] {youtube_id} selected_bandwidth={selected_bandwidth} media_lines={len(selected_media_lines)}/{len(media_lines)}")
 
-    final_m3u8 = "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n"
-    for media_line in selected_media_lines:
-        final_m3u8 += f"{media_line}\n"
+    final_lines = ["#EXTM3U", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    final_lines.extend(selected_media_lines)
 
     if best_video_info and best_video_url:
-        final_m3u8 += f"{best_video_info}\n{best_video_url}\n"
+        if not selected_media_lines and audio_group_re.search(best_video_info):
+            # The variant names an audio group we removed: drop that name
+            best_video_info = re.sub(r',?\bAUDIO="[^"]*"', '', best_video_info)
+            best_video_info = re.sub(r',{2,}', ',', best_video_info)
+            best_video_info = best_video_info.replace(':,', ':').rstrip(',')
+            log("[direct-manifest] stripped dangling AUDIO reference")
+        final_lines.append(best_video_info)
+        final_lines.append(best_video_url)
 
-    return final_m3u8
+    return "\n".join(final_lines) + "\n"
+

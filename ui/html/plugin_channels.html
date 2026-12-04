@@ -116,7 +116,7 @@ fe80grau
     <div class="mb-6 p-4 rounded-lg bg-green-100 dark:bg-green-900/30 border border-green-200 dark:border-green-800 text-green-800 dark:text-green-300">
       <div class="flex items-center gap-2">
         <span class="material-symbols-outlined">check_circle</span>
-        <span>{{ plugin.path }}/channels_list.json saved successfully.</span>
+        <span>{{ plugin.channels_file }} saved successfully.</span>
       </div>
     </div>
   {% else %}
@@ -131,7 +131,7 @@ fe80grau
 <div class="bg-white dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-800 shadow-sm">
 <div class="p-6 border-b border-gray-200 dark:border-gray-800">
 <h3 class="text-lg font-semibold text-gray-900 dark:text-white">Channel List</h3>
-<p class="text-sm text-gray-500 dark:text-gray-400 mt-1">{{ plugin.path }}/channels_list.json</p>
+<p class="text-sm text-gray-500 dark:text-gray-400 mt-1">{{ plugin.channels_file }}</p>
 </div>
 <form method="post" class="p-6">
 <div id="plugin-fields" class="space-y-3">

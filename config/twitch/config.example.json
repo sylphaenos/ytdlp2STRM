@@ -1,0 +1,18 @@
+{
+    "strm_output_folder": "/media/Twitch",
+    "channels_list_file": "./config/twitch/channel_list.json",
+    "days_dateafter": "10",
+    "channel_delay_min": 10,
+    "channel_delay_max": 60,
+    "videos_limit": "10",
+    "cookies": "",
+    "cookie_value": "",
+    "episode_format": "sequential",
+    "video_quality": "best",
+    "chapter_images_location": "separate",
+    "chapter_images_folder": "./chapter_images",
+    "jellyfin_integration": false,
+    "jellyfin_base_url": "http://localhost:8096",
+    "jellyfin_api_key": "",
+    "jellyfin_library_name": "Twitch"
+}

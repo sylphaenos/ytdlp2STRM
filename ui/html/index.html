@@ -250,7 +250,7 @@
     </main>
   </div>
   
-  <!-- Modal de Confirmación y Resultado -->
+  <!-- Confirmation and result modal -->
   <div id="restart-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
     <div class="bg-white dark:bg-gray-900 rounded-lg shadow-xl max-w-md w-full p-6 border border-gray-200 dark:border-gray-800">
       <div class="flex items-center justify-between mb-4">
@@ -264,7 +264,7 @@
       </div>
       <div id="modal-actions" class="flex gap-3 justify-end">
         <button id="modal-cancel" class="px-4 py-2 rounded-md bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
-          Cancelar
+          Cancel
         </button>
         <button id="modal-confirm" class="px-4 py-2 rounded-md bg-red-600 hover:bg-red-700 text-white transition-colors">
           Restart
@@ -276,7 +276,6 @@
   <script src="/mobile-menu.js"></script>
   <script src="/cli.js?v=3"></script>
   <script>
-    // Modal Functions
     const modal = document.getElementById('restart-modal');
     const modalTitle = document.getElementById('modal-title');
     const modalContent = document.getElementById('modal-content');
@@ -293,20 +292,17 @@
       modal.classList.add('hidden');
     }
     
-    function showSuccessModal(message, os) {
-      modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined text-green-600">check_circle</span>Reinicio Exitoso</span>';
+    function showSuccessModal(message) {
+      modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined text-green-600">check_circle</span>Restart OK</span>';
       modalContent.innerHTML = `
         <div class="space-y-3">
           <p class="text-gray-700 dark:text-gray-300">${message}</p>
-          <div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-3">
-            <p class="text-sm text-green-800 dark:text-green-300"><strong>Sistema:</strong> ${os}</p>
-          </div>
-          <p class="text-sm text-gray-500 dark:text-gray-400">La página se recargará en 3 segundos...</p>
+          <p class="text-sm text-gray-500 dark:text-gray-400">The page will reload in 3 seconds...</p>
         </div>
       `;
       modalActions.innerHTML = `
         <button onclick="window.location.reload()" class="px-4 py-2 rounded-md bg-green-600 hover:bg-green-700 text-white transition-colors">
-          Recargar Ahora
+          Reload Now
         </button>
       `;
       showModal();
@@ -316,45 +312,43 @@
       }, 3000);
     }
     
-    function showErrorModal(message, os) {
+    function showErrorModal(message) {
       modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined text-red-600">error</span>Restart Error</span>';
       modalContent.innerHTML = `
         <div class="space-y-3">
           <p class="text-gray-700 dark:text-gray-300">Unable to restart:</p>
           <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3">
             <p class="text-sm text-red-800 dark:text-red-300">${message}</p>
-            ${os ? `<p class="text-sm text-red-700 dark:text-red-400 mt-2"><strong>System:</strong> ${os}</p>` : ''}
           </div>
         </div>
       `;
       modalActions.innerHTML = `
         <button onclick="hideModal()" class="px-4 py-2 rounded-md bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
-          Cerrar
+          Close
         </button>
       `;
       showModal();
     }
     
-    // Close modal handlers
     modalClose.addEventListener('click', hideModal);
     modalCancel.addEventListener('click', hideModal);
     modal.addEventListener('click', function(e) {
       if (e.target === modal) hideModal();
     });
     
-    // Restart Service Button Handler
+    // Restart button
     const restartBtn = document.getElementById('restart-service-btn');
     const originalBtnHTML = restartBtn.innerHTML;
     
     restartBtn.addEventListener('click', function() {
-      // Reset modal to confirmation state
+      // Ask first
       modalTitle.textContent = 'Restart';
       modalContent.innerHTML = `
         <p class="text-gray-700 dark:text-gray-300">Are you sure you want to restart ytdlp2STRM?</p>
       `;
       modalActions.innerHTML = `
         <button id="modal-cancel-new" class="px-4 py-2 rounded-md bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors">
-          Cancelar
+          Cancel
         </button>
         <button id="modal-confirm-new" class="px-4 py-2 rounded-md bg-red-600 hover:bg-red-700 text-white transition-colors">
           Restart
@@ -363,17 +357,14 @@
       
       showModal();
       
-      // Re-attach event listeners
       document.getElementById('modal-cancel-new').addEventListener('click', hideModal);
       document.getElementById('modal-confirm-new').addEventListener('click', async function() {
-        // Show loading state
-        modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined animate-spin">refresh</span>Reiniciando...</span>';
-        modalContent.innerHTML = '<p class="text-gray-700 dark:text-gray-300">Por favor espera mientras se reinicia el servicio...</p>';
+        modalTitle.innerHTML = '<span class="flex items-center gap-2"><span class="material-symbols-outlined animate-spin">refresh</span>Restarting...</span>';
+        modalContent.innerHTML = '<p class="text-gray-700 dark:text-gray-300">Please wait while the service restarts...</p>';
         modalActions.innerHTML = '';
         
-        // Update button state
         restartBtn.disabled = true;
-        restartBtn.innerHTML = '<span class="material-symbols-outlined text-sm md:text-base animate-spin">refresh</span><span class="hidden sm:inline">Reiniciando...</span>';
+        restartBtn.innerHTML = '<span class="material-symbols-outlined text-sm md:text-base animate-spin">refresh</span><span class="hidden sm:inline">Restarting...</span>';
         
         try {
           const response = await fetch('/restart_service', {
@@ -386,19 +377,17 @@
           const data = await response.json();
           
           if (data.success) {
-            // Success
-            restartBtn.innerHTML = '<span class="material-symbols-outlined text-sm md:text-base">check_circle</span><span class="hidden sm:inline">Reiniciado ✓</span>';
+            restartBtn.innerHTML = '<span class="material-symbols-outlined text-sm md:text-base">check_circle</span><span class="hidden sm:inline">Restarted ✓</span>';
             restartBtn.classList.remove('bg-red-600', 'hover:bg-red-700');
             restartBtn.classList.add('bg-green-600', 'hover:bg-green-700');
             
-            showSuccessModal(data.message, data.os);
+            showSuccessModal(data.message);
           } else {
-            // Error
             restartBtn.innerHTML = '<span class="material-symbols-outlined text-sm md:text-base">error</span><span class="hidden sm:inline">Error</span>';
             restartBtn.classList.remove('bg-red-600', 'hover:bg-red-700');
             restartBtn.classList.add('bg-orange-600', 'hover:bg-orange-700');
             
-            showErrorModal(data.message, data.os);
+            showErrorModal(data.message);
             
             // Restore button after 3 seconds
             setTimeout(() => {
@@ -409,12 +398,11 @@
             }, 3000);
           }
         } catch (error) {
-          // Network error
           restartBtn.innerHTML = '<span class="material-symbols-outlined text-sm md:text-base">error</span><span class="hidden sm:inline">Error</span>';
           restartBtn.classList.remove('bg-red-600', 'hover:bg-red-700');
           restartBtn.classList.add('bg-orange-600', 'hover:bg-orange-700');
           
-          showErrorModal(error.message || 'No se pudo comunicar con el servidor', 'Error de conexión');
+          showErrorModal(error.message || 'Could not reach the server');
           
           // Restore button after 3 seconds
           setTimeout(() => {
