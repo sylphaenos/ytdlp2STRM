@@ -3,6 +3,8 @@
 Cooldowns are kept per operation (a string such as "extract:<video id>").
 GLOBAL is shared by all YouTube work. It is set when YouTube says "slow down".
 """
+import json
+import os
 import random
 import re
 import threading
@@ -12,6 +14,9 @@ from email.utils import parsedate_to_datetime
 import requests
 
 GLOBAL = "youtube:global"
+TWITCH_GLOBAL = "twitch:global"
+# Cooldowns are saved here, so a restart does not forget a rate limit.
+STATE_PATH = os.environ.get("POLITE_STATE_PATH", "./config/polite_state.json")
 RETRYABLE_STATUS = (429, 500, 502, 503, 504)
 MAX_RETRY_AFTER = 3600  # never wait longer than 1 hour because of a header
 
@@ -23,6 +28,34 @@ _RATE_LIMIT_RE = re.compile(
 
 _lock = threading.Lock()
 _state = {}  # key -> [failure count, blocked until (epoch seconds)]
+
+
+def _load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as state_file:
+            saved = json.load(state_file)
+        now = time.time()
+        for key, (count, until) in saved.items():
+            # keep a failure count for a day after its cooldown ended (backoff keeps growing)
+            if until > now - 86400:
+                _state[key] = [int(count), float(until)]
+    except Exception:
+        pass  # no file or a broken file: start empty
+
+
+def _save_state():
+    """Write the state to disk. Call it with _lock held."""
+    try:
+        os.makedirs(os.path.dirname(STATE_PATH) or ".", exist_ok=True)
+        temp_path = f"{STATE_PATH}.tmp"
+        with open(temp_path, "w", encoding="utf-8") as state_file:
+            json.dump(_state, state_file)
+        os.replace(temp_path, STATE_PATH)  # a crash never leaves a broken file
+    except Exception:
+        pass
+
+
+_load_state()
 
 
 def remaining(key):
@@ -52,12 +85,14 @@ def record_failure(key, retry_after=None, base=5.0, cap=900.0):
         else:
             delay = backoff_delay(state[0], base, cap)
         state[1] = max(state[1], time.time() + delay)
+        _save_state()
         return delay
 
 
 def record_success(key):
     with _lock:
-        _state.pop(key, None)
+        if _state.pop(key, None) is not None:
+            _save_state()
 
 
 def parse_retry_after(value):
@@ -75,7 +110,13 @@ def parse_retry_after(value):
 
 
 def looks_rate_limited(text):
-    return bool(_RATE_LIMIT_RE.search(text or ""))
+    """True when yt-dlp output says "slow down".
+
+    JSON lines (video metadata) are ignored: a video description can contain
+    words like "rate limit" and must not start a cooldown.
+    """
+    lines = [line for line in (text or "").splitlines() if not line.lstrip().startswith("{")]
+    return bool(_RATE_LIMIT_RE.search("\n".join(lines)))
 
 
 def polite_get(url, op, timeout=15, retries=2, max_wait=10, **kwargs):

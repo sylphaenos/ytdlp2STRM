@@ -1,12 +1,12 @@
 import os
 import json
-import random
 import time
+import random
 import subprocess
 import threading
 import requests
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from cachetools import TTLCache
 from urllib.parse import quote
 from utils.episode_numbering import (
@@ -15,6 +15,7 @@ from utils.episode_numbering import (
 )
 from utils.sanitize import sanitize
 from utils import polite
+from utils.scan_cache import ScanCache, OLD_SKIP_DAYS, FAILED_SKIP_HOURS
 from utils.ytdlp_common import quality_height, format_selector, find_strm_path_for_video_id, read_strm_texts
 from utils.hls_manifest import make_master_playlist_absolute, make_media_playlist_absolute, filter_manifest
 from flask import stream_with_context, Response, send_file, redirect, request
@@ -26,12 +27,7 @@ from clases.log import log as l
 from clases.jellyfin_notifier.jellyfin_notifier import JellyfinNotifier
 
 recent_requests = TTLCache(maxsize=200, ttl=30)
-direct_stream_cache = TTLCache(maxsize=500, ttl=1800)  # audio URLs only. Manifests are cached on disk.
-direct_neighbor_cache = TTLCache(maxsize=5000, ttl=86400)
-direct_prewarm_inflight = TTLCache(maxsize=1000, ttl=600)
-direct_neighbor_index_inflight = TTLCache(maxsize=1, ttl=600)
-direct_prewarm_lock = threading.Lock()
-direct_prewarm_semaphore = threading.Semaphore(2)
+direct_stream_cache = TTLCache(maxsize=500, ttl=1800)
 DIRECT_CACHE_VERSION = "v4"
 
 ## -- LOAD CONFIG AND CHANNELS FILES
@@ -62,13 +58,6 @@ def _config_int(key, default):
         return default
 
 
-def _config_float(key, default):
-    try:
-        return float(config[key])
-    except Exception:
-        return default
-
-
 media_folder = config["strm_output_folder"]
 days_dateafter = str(config.get("days_dateafter", "10"))
 videos_limit = str(_config_int("videos_limit", 10))
@@ -81,12 +70,24 @@ sponsorblock = _config_bool("sponsorblock", False)
 sponsorblock_cats = config.get("sponsorblock_cats", "sponsor")
 direct_stream_cache_hours = min(_config_int("direct_stream_cache_hours", 4), 5)
 direct_serve_media_playlist = _config_bool("direct_serve_media_playlist", False)
-direct_prewarm_latest_per_channel = _config_int("direct_prewarm_latest_per_channel", 1)
-direct_prewarm_neighbors = _config_bool("direct_prewarm_neighbors", True)
-# Pause (seconds, with jitter) between channels during a scan. 0 = no pause.
-channel_delay_seconds = _config_float("channel_delay_seconds", 2.0)
 proxy = config.get("proxy", False)
 proxy_url = config.get("proxy_url", "")
+# Stop reading a channel's video list at the first video that already has an STRM
+stop_on_existing = _config_bool("stop_on_existing", False)
+# Random wait (in seconds) between channels. 0 and 0 = no wait.
+channel_delay_min = max(0, _config_int("channel_delay_min", 0))
+channel_delay_max = max(channel_delay_min, _config_int("channel_delay_max", 0))
+# Seconds yt-dlp waits between its requests when listing IDs. Also the base of the pause
+# between groups of videos being loaded (0 = no wait).
+try:
+    request_sleep_seconds = max(0.0, float(config.get("request_sleep_seconds", 0.75)))
+except (TypeError, ValueError):
+    request_sleep_seconds = 0.75
+# Days to keep the channel name, images and description before asking YouTube again
+channel_info_refresh_days = max(1, _config_int("channel_info_refresh_days", 7))
+# Videos are loaded in small groups. Loading stops at the first video older than days_dateafter.
+DETAIL_BATCH_SIZE = 5
+scan_cache = ScanCache(os.path.join(media_folder, ".scan_cache.json"))
 
 source_platform = "youtube"
 host = ytdlp2strm_config['ytdlp2strm_host']
@@ -253,6 +254,7 @@ class Youtube:
         self.channel_description = None
         self.channel_poster = None
         self.channel_landscape = None
+        self.listed_ids = []  # every ID in the channel list, newest first (new or not)
 
     @staticmethod
     def _normalize_yt_url(url):
@@ -295,6 +297,16 @@ class Youtube:
     def load_channel_info(self):
         """Fill name, description and images from self.channel_url."""
         self.channel_url = self._normalize_yt_url(self.channel_url)
+
+        # Name, description and images rarely change: reuse them for a few days
+        cached = scan_cache.get_info(self.channel_url, channel_info_refresh_days)
+        if cached and cached.get("name"):
+            self.channel_name = cached["name"]
+            self.channel_description = cached.get("description", "")
+            self.channel_poster = cached.get("poster")
+            self.channel_landscape = cached.get("landscape")
+            return
+
         self.channel_name = self.get_channel_name()
         if self._is_playlist():
             self.channel_description = f'Playlist {self.channel_name}'
@@ -303,6 +315,16 @@ class Youtube:
         thumbs = self.get_channel_images()
         self.channel_poster = thumbs['poster']
         self.channel_landscape = thumbs['landscape']
+
+        # Save only a real answer. Images mean YouTube answered (not a cooldown).
+        if (self.channel_poster or self.channel_landscape) and not _cooling_down():
+            scan_cache.set_info(
+                self.channel_url,
+                name=self.channel_name,
+                description=self.channel_description,
+                poster=self.channel_poster,
+                landscape=self.channel_landscape,
+            )
 
     def get_results(self):
         # Channel list entry formats:
@@ -337,7 +359,136 @@ class Youtube:
     def _keyword(self):
         return self.channel.split('keyword-', 1)[1]
 
+    def _video_dict(self, data, audio, playlist):
+        video_id = data.get('id')
+        return {
+            'id': f'{video_id}-audio' if audio else video_id,
+            'title': data.get('title') or video_id,
+            'upload_date': data.get('upload_date'),
+            'thumbnail': data.get('thumbnail'),
+            'description': data.get('description') or '',
+            'channel_id': self._playlist_id() if playlist else data.get('channel_id'),
+            'uploader_id': sanitize(self.channel_name) if playlist else data.get('uploader_id'),
+            'duration': data.get('duration'),
+        }
+
+    @staticmethod
+    def _parse_json_lines(output):
+        for line in (output or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except ValueError:
+                l.log("youtube", f"Skipping invalid yt-dlp output: {line[:200]}")
+                continue
+            if isinstance(data, dict) and data.get('id'):
+                yield data
+
     def _fetch_videos(self, url, audio=False, use_dateafter=False, playlist=False):
+        """Return the new videos (newest first) with their full metadata.
+
+        Fast way, when the library folder of this channel is known: list only the
+        IDs (cheap), skip the ones already in the library, and load full metadata
+        for the new ones only. Otherwise (first run, keyword search) load everything.
+        """
+        key = self.channel_url
+        folder = scan_cache.get_folder(key) if key else None
+        if not folder:
+            videos = self._fetch_videos_full(url, audio, use_dateafter, playlist)
+            self.listed_ids = [video['id'] for video in videos]
+            return videos
+
+        ids = self._list_ids(url)
+        suffix = '-audio' if audio else ''
+        self.listed_ids = [f'{video_id}{suffix}' for video_id in ids]
+
+        known_texts = read_strm_texts(f"{media_folder}/{folder}")
+        skipped = scan_cache.skipped(key)
+        wanted = []
+        for video_id in ids:
+            if any(f'{video_id}{suffix}' in text for text in known_texts):
+                if stop_on_existing:
+                    l.log("youtube", f'Video {video_id} already exists, stop looking for older videos')
+                    break
+                continue
+            if video_id not in skipped:
+                wanted.append(video_id)
+
+        l.log("youtube", f'Listed {len(ids)} videos, {len(wanted)} to load')
+        return self._load_new_videos(wanted, audio, use_dateafter, playlist, key)
+
+    def _list_ids(self, url):
+        """Video IDs of a channel, playlist or search. One cheap list request."""
+        args = [
+            '--compat-options', 'no-youtube-channel-redirect',
+            '--compat-options', 'no-youtube-unavailable-videos',
+            '--flat-playlist',
+            '--playlist-start', '1',
+            '--playlist-end', videos_limit,
+            '--no-warnings',
+            *_sleep_requests_args(),
+            '--print', 'id',
+            url
+        ]
+        ids = []
+        for line in run_ytdlp(args, op=f'list:{url}').splitlines():
+            line = line.strip()
+            # A video ID has 11 characters. This drops playlist IDs and messages.
+            if re.fullmatch(r'[\w-]{11}', line) and line not in ids:
+                ids.append(line)
+        return ids
+
+    def _load_new_videos(self, ids, audio, use_dateafter, playlist, key):
+        """Load full metadata of `ids` in small groups.
+
+        IDs are newest first. At the first video older than days_dateafter the
+        rest is older too, so loading stops and these IDs are remembered.
+        """
+        cutoff = None
+        if use_dateafter:
+            days = _config_int("days_dateafter", 10)
+            cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y%m%d')
+
+        videos, failed, first_old = [], [], None
+        for start in range(0, len(ids), DETAIL_BATCH_SIZE):
+            batch = ids[start:start + DETAIL_BATCH_SIZE]
+            if start:
+                _pause_between_batches()
+            l.log("youtube", f'Loading videos {start + 1}-{start + len(batch)} of {len(ids)}...')
+            args = [
+                '--compat-options', 'no-youtube-channel-redirect',
+                '--compat-options', 'no-youtube-unavailable-videos',
+                '--no-warnings',
+                '--dump-json',
+                *[_watch_url(video_id) for video_id in batch]
+            ]
+            output = run_ytdlp(args, op=f'list:{key}')
+            if _cooling_down(f'list:{key}'):
+                break  # YouTube asked us to slow down: stop, remember nothing
+
+            got = set()
+            for data in self._parse_json_lines(output):
+                got.add(data['id'])
+                upload_date = str(data.get('upload_date') or '')
+                if cutoff and upload_date and upload_date < cutoff:
+                    first_old = first_old or data['id']
+                    continue
+                videos.append(self._video_dict(data, audio, playlist))
+            failed += [video_id for video_id in batch if video_id not in got]
+            if first_old:
+                break
+
+        if first_old:
+            added = {video['id'] for video in videos}
+            suffix = '-audio' if audio else ''
+            too_old = [i for i in ids[ids.index(first_old):] if f'{i}{suffix}' not in added]
+            scan_cache.skip(key, too_old, OLD_SKIP_DAYS * 86400)
+        scan_cache.skip(key, failed, FAILED_SKIP_HOURS * 3600)
+        return videos
+
+    def _fetch_videos_full(self, url, audio=False, use_dateafter=False, playlist=False):
         args = [
             '--compat-options', 'no-youtube-channel-redirect',
             '--compat-options', 'no-youtube-unavailable-videos',
@@ -352,32 +503,8 @@ class Youtube:
             url
         ]
 
-        videos = []
-        for line in run_ytdlp(args, op=f'list:{url}').splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                data = json.loads(line)
-            except ValueError:
-                l.log("youtube", f"Skipping invalid yt-dlp output: {line[:200]}")
-                continue
-
-            video_id = data.get('id')
-            if not video_id:
-                continue
-
-            videos.append({
-                'id': f'{video_id}-audio' if audio else video_id,
-                'title': data.get('title') or video_id,
-                'upload_date': data.get('upload_date'),
-                'thumbnail': data.get('thumbnail'),
-                'description': data.get('description') or '',
-                'channel_id': self._playlist_id() if playlist else data.get('channel_id'),
-                'uploader_id': sanitize(self.channel_name) if playlist else data.get('uploader_id'),
-                'duration': data.get('duration'),
-            })
-        return videos
+        output = run_ytdlp(args, op=f'list:{url}')
+        return [self._video_dict(data, audio, playlist) for data in self._parse_json_lines(output)]
 
     def get_channel_videos(self):
         return self._fetch_videos(self._channel_tab_url(), use_dateafter=True)
@@ -597,7 +724,6 @@ def _direct_stream_cache_path(youtube_id):
     # video_quality in config invalidates previously-cached variant URLs.
     return os.path.join(media_folder, ".direct_cache", f"{youtube_id}.{lang}.{_quality_cache_tag()}.{DIRECT_CACHE_VERSION}.m3u8")
 
-
 def _cleanup_direct_cache():
     """Delete cached manifests older than the cache limit."""
     cache_dir = os.path.join(media_folder, ".direct_cache")
@@ -613,9 +739,9 @@ def _cleanup_direct_cache():
         except OSError:
             pass
 
-
 def _save_direct_stream(youtube_id, m3u8_content):
-    """Save the manifest on disk."""
+    """Save the manifest in memory and on disk."""
+    direct_stream_cache[_stream_cache_key(youtube_id)] = m3u8_content
     cache_path = _direct_stream_cache_path(youtube_id)
     try:
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
@@ -636,123 +762,6 @@ def _load_direct_stream(youtube_id):
             pass
     return None
 
-
-def _is_direct_stream_cached(youtube_id):
-    return _is_direct_stream_cache_valid(_direct_stream_cache_path(youtube_id))
-
-
-def _prewarm_direct_stream(youtube_id, reason):
-    if not youtube_id or is_audio_id(youtube_id) or _is_direct_stream_cached(youtube_id):
-        return
-    if _cooling_down(f"extract:{youtube_id}"):
-        return
-
-    with direct_prewarm_lock:
-        if youtube_id in direct_prewarm_inflight:
-            return
-        direct_prewarm_inflight[youtube_id] = time.time()
-
-    def worker():
-        started_at = time.time()
-        direct_prewarm_semaphore.acquire()
-        try:
-            if _is_direct_stream_cached(youtube_id):
-                return
-            l.log("youtube", f"[direct-prewarm] start {youtube_id} reason={reason}")
-            m3u8_content = _resolve_direct_m3u8(youtube_id)
-            elapsed = time.time() - started_at
-            if m3u8_content:
-                _save_direct_stream(youtube_id, m3u8_content)
-                l.log("youtube", f"[direct-prewarm] done {youtube_id} reason={reason} elapsed={elapsed:.3f}s bytes={len(m3u8_content)}")
-            else:
-                l.log("youtube", f"[direct-prewarm] skipped {youtube_id} reason={reason} elapsed={elapsed:.3f}s")
-        except Exception as e:
-            l.log("youtube", f"[direct-prewarm] error {youtube_id} reason={reason}: {e}")
-        finally:
-            direct_prewarm_semaphore.release()
-            with direct_prewarm_lock:
-                direct_prewarm_inflight.pop(youtube_id, None)
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-def _index_neighbor_ids(video_ids):
-    for idx, video_id in enumerate(video_ids):
-        previous_id = video_ids[idx - 1] if idx > 0 else None
-        next_id = video_ids[idx + 1] if idx + 1 < len(video_ids) else None
-        direct_neighbor_cache[video_id] = (previous_id, next_id)
-    return len(video_ids)
-
-
-def _index_direct_neighbors(videos):
-    _index_neighbor_ids([video.get('id') for video in videos if video.get('id')])
-
-
-def _prewarm_cached_neighbors(youtube_id):
-    """Prewarm the previous/next video. Returns False if not indexed yet."""
-    neighbors = direct_neighbor_cache.get(youtube_id)
-    if not neighbors:
-        return False
-    for neighbor_id in neighbors:
-        if neighbor_id:
-            _prewarm_direct_stream(neighbor_id, f"neighbor:{youtube_id}")
-    return True
-
-
-def _extract_direct_video_id_from_strm(strm_path):
-    try:
-        with open(strm_path, 'r', encoding='utf-8') as strm_file:
-            content = strm_file.read().strip()
-        match = re.search(r'/youtube/(?:direct|redirect)/([^/?\s]+)', content)
-        if match:
-            return match.group(1)
-    except Exception:
-        pass
-    return None
-
-
-def _index_direct_neighbors_from_disk(seed_youtube_id=None):
-    with direct_prewarm_lock:
-        if "disk-index" in direct_neighbor_index_inflight:
-            return
-        direct_neighbor_index_inflight["disk-index"] = time.time()
-
-    def worker():
-        started_at = time.time()
-        indexed = 0
-        try:
-            for root, dirs, files in os.walk(media_folder):
-                video_ids = []
-                for file in sorted(files):
-                    if file.endswith(".strm"):
-                        video_id = _extract_direct_video_id_from_strm(os.path.join(root, file))
-                        if video_id:
-                            video_ids.append(video_id)
-                indexed += _index_neighbor_ids(video_ids)
-            l.log("youtube", f"[direct-neighbors] indexed_from_disk={indexed} elapsed={time.time() - started_at:.3f}s")
-            if seed_youtube_id:
-                _prewarm_cached_neighbors(seed_youtube_id)
-        except Exception as e:
-            l.log("youtube", f"[direct-neighbors] disk index error: {e}")
-        finally:
-            with direct_prewarm_lock:
-                direct_neighbor_index_inflight.pop("disk-index", None)
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-def _prewarm_direct_neighbors(youtube_id):
-    if not direct_prewarm_neighbors:
-        return
-    if not _prewarm_cached_neighbors(youtube_id):
-        _index_direct_neighbors_from_disk(youtube_id)
-
-
-def _prewarm_latest_direct_streams(videos):
-    if direct_prewarm_latest_per_channel <= 0:
-        return
-    for video in reversed(videos[-direct_prewarm_latest_per_channel:]):
-        _prewarm_direct_stream(video.get('id'), "latest-channel-video")
 
 
 ## -- END
@@ -842,6 +851,44 @@ def _prepare_channel_folder(yt, channel_path, channel_id):
 ## -- END
 
 
+def _sleep_requests_args():
+    return ['--sleep-requests', str(request_sleep_seconds)] if request_sleep_seconds > 0 else []
+
+
+def _pause_between_batches():
+    """Short random pause between groups of videos. Not inside one video: yt-dlp
+    would then sleep before each of its many requests and a group takes minutes."""
+    if request_sleep_seconds > 0:
+        time.sleep(random.uniform(1, 3) * request_sleep_seconds)
+
+
+def _only_videos_before_first_existing(videos):
+    """Keep the videos that come before the first one with an existing STRM.
+
+    `videos` must be newest first (the order yt-dlp returns).
+    """
+    strm_texts = {}  # channel path -> text of its .strm files, read once
+    new_videos = []
+    for video in videos:
+        video_id = video.get('id')
+        channel_path = f"{media_folder}/{_channel_folder_name(video)}"
+        if channel_path not in strm_texts:
+            strm_texts[channel_path] = read_strm_texts(channel_path)
+        if any(video_id in text for text in strm_texts[channel_path]):
+            l.log("youtube", f'Video {video_id} already exists, stop looking for older videos')
+            break
+        new_videos.append(video)
+    return new_videos
+
+
+def _wait_between_channels():
+    if channel_delay_max <= 0:
+        return
+    delay = random.uniform(channel_delay_min, channel_delay_max)
+    l.log("youtube", f'Waiting {delay:.1f}s before the next channel...')
+    time.sleep(delay)
+
+
 ## -- MANDATORY TO_STRM FUNCTION
 def to_strm(method):
     use_mmdd = episode_format == 'mmdd'
@@ -849,12 +896,14 @@ def to_strm(method):
     jellyfin_notifier = JellyfinNotifier(config)
     _cleanup_direct_cache()
 
-    for index, youtube_channel in enumerate(channels):
+    # Random order: if a cooldown ends the scan early, the same channels are not always the ones missed
+    scan_order = random.sample(list(channels), len(channels))
+    for index, youtube_channel in enumerate(scan_order):
         if polite.remaining(polite.GLOBAL) > 0:
             l.log("youtube", "[polite] YouTube is rate limiting us. Scan stopped, it will run again later.")
             break
-        if index and channel_delay_seconds > 0:
-            time.sleep(random.uniform(0.5, 1.5) * channel_delay_seconds)
+        if index:
+            _wait_between_channels()
         l.log("youtube", " --------------- ")
         l.log("youtube", f'Working {youtube_channel}...')
         yt = Youtube(youtube_channel)
@@ -867,21 +916,32 @@ def to_strm(method):
         l.log("youtube", 'Channel Description: ')
         l.log("youtube", yt.channel_description or "")
 
-        if not videos:
+        # Every ID in the list, new or not (videos has only the new ones in the fast way)
+        listed = yt.listed_ids or [v['id'] for v in videos]
+        if not listed:
             l.log("youtube", " no videos detected...")
             continue
 
-        l.log("youtube", f'Videos detected: {len(videos)}')
-        # Reverse video list so oldest videos get lower episode numbers
-        videos.reverse()
-        _index_direct_neighbors(videos)
-        _prewarm_latest_direct_streams(videos)
+        l.log("youtube", f'Videos detected: {len(listed)}, new to check: {len(videos)}')
+        if yt.channel_url and videos:
+            # Remember the library folder: next scans can list IDs only
+            scan_cache.set_folder(yt.channel_url, _channel_folder_name(videos[0]))
+
+        # Videos are newest first here. Cut at the first existing STRM.
+        videos_to_add = (
+            _only_videos_before_first_existing(videos)
+            if stop_on_existing
+            else videos[:]
+        )
+
+        # Process oldest first for episode numbering.
+        videos_to_add.reverse()
 
         prepared_folders = set()
         strm_texts = {}  # channel path -> text of its .strm files, read once
         new_files = 0
 
-        for video in videos:
+        for video in videos_to_add:
             metadata = parse_youtube_video(video)
             if not metadata:
                 continue
@@ -949,8 +1009,6 @@ def to_strm(method):
                     "uniqueid_type": "youtube",
                     "duration_seconds": metadata["duration_seconds"],
                     "runtime": metadata["runtime"],
-                    "video_codec": "h264",
-                    "audio_codec": "aac",
                     "plot": metadata["description"].replace('\n', ' <br/>\n '),
                     "season": str(year),
                     "episode": episode_number,
@@ -1005,7 +1063,6 @@ def direct(youtube_id, remote_addr):
 
     cached_stream = _load_direct_stream(youtube_id)
     if cached_stream:
-        _prewarm_direct_neighbors(youtube_id)
         return _make_direct_response(cached_stream)
 
     # Cooling down after a failure or a 429/503: answer 503 + Retry-After
@@ -1018,7 +1075,6 @@ def direct(youtube_id, remote_addr):
     if filtered_content:
         polite.record_success(op)
         _save_direct_stream(youtube_id, filtered_content)
-        _prewarm_direct_neighbors(youtube_id)
         return _make_direct_response(filtered_content)
 
     l.log("youtube", 'No manifest detected. Check your cookies config. \n* This video is age-restricted; some formats may be missing without authentication. Use --cookies-from-browser or --cookies for the authentication \n* Serving SD format. Please configure your cookies appropriately to access the manifest that serves the highest quality for this video')

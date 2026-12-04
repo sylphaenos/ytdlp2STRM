@@ -143,8 +143,8 @@ def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
 
         if not matching_audio:
             # No track in `lang`: use the original track
-            matching_audio = [(i, l) for i, l in enumerate(selected_media_lines)
-                              if re.search(r'\bNAME="[^"]*original', l, re.I)]
+            matching_audio = [(i, ln) for i, ln in enumerate(selected_media_lines)
+                              if re.search(r'\bNAME="[^"]*original', ln, re.I)]
 
         if matching_audio:
             # Prefer the original audio rendition when available.
@@ -177,7 +177,6 @@ def filter_manifest(m3u8_content, lang, max_height, log=None, youtube_id=None):
 
                 updated_media.append(line)
 
-            #selected_media_lines = updated_media
             selected_media_lines = [updated_media[preferred_idx]]
 
             log(f"[direct-manifest] default audio: {preferred[1]}"

@@ -1,17 +1,20 @@
 from flask import stream_with_context, Response
 from utils.sanitize import sanitize
-from utils.ytdlp_common import format_selector, find_strm_path_for_video_id
+from utils.ytdlp_common import format_selector, find_strm_path_for_video_id, read_strm_texts
+from utils import polite
+from utils.scan_cache import ScanCache, OLD_SKIP_DAYS, FAILED_SKIP_HOURS
 import json
 import os
 import requests
 import re
+import random
 import subprocess
 from utils.episode_numbering import (
     format_episode_title,
     extract_episode_number
 )
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from cachetools import TTLCache
 from clases.config import config as c
 from clases.worker import worker as w
@@ -26,10 +29,24 @@ class Twitch:
     def __init__(self, channel):
         self.channel = channel
         self.twitch_channel_url = "https://www.twitch.tv/{}".format(channel)
+        self.cache_key = f"twitch:{channel}"
+        self.op = f"channel:{channel}"  # cooldown name for all requests of this channel
+        self.load_channel_info()
+        self.direct = self.get_direct()  # live check: runs on every scan
+        self.videos = self.get_videos()
+
+    def load_channel_info(self):
+        """Name and images rarely change: reuse them for a few days."""
+        cached = scan_cache.get_info(self.cache_key, channel_info_refresh_days)
+        if cached and cached.get("name"):
+            self.channel_name = cached["name"]
+            self.images = cached["images"]
+            return
+
         self.channel_name = self.get_name()
         self.images = self.get_thumbs()
-        self.direct = self.get_direct()
-        self.videos = self.get_videos()
+        if self.images.get("poster") or self.images.get("landscape"):
+            scan_cache.set_info(self.cache_key, name=self.channel_name, images=self.images)
 
     def get_name(self):
         l.log("twitch", f"Getting name for channel: {self.channel}")
@@ -41,7 +58,7 @@ class Twitch:
             '--ignore-errors',
             '--no-warnings',
             '--compat-options', 'no-youtube-channel-redirect',
-        ]).strip().replace('"', '')
+        ], op=self.op).strip().replace('"', '')
         l.log("twitch", f"Got channel name: {channel_name}")
 
         if 'ERROR' in channel_name or not channel_name:
@@ -56,7 +73,7 @@ class Twitch:
             '--ignore-errors',
             '--no-warnings',
             self.twitch_channel_url
-        ])
+        ], op=self.op)
 
         # Use the first JSON line. Ignore any other yt-dlp output.
         lines = [x for x in output.splitlines() if x.startswith('{')]
@@ -89,6 +106,8 @@ class Twitch:
             }
         ]
 
+        if _cooling_down(self.op):
+            return []
         try:
             response = requests.post(
                 'https://gql.twitch.tv/gql',
@@ -96,6 +115,11 @@ class Twitch:
                 json=data,
                 timeout=15
             )
+            if response.status_code in (429, 503):
+                retry_after = polite.parse_retry_after(response.headers.get("Retry-After"))
+                delay = polite.record_failure(GLOBAL, retry_after, base=60.0, cap=1800.0)
+                l.log("twitch", f"[polite] Twitch API answered {response.status_code}. Cooling down {delay:.0f}s")
+                return []
             result = response.json()
             # A good answer is a list. An error answer is a dict.
             return result if isinstance(result, list) else []
@@ -114,7 +138,7 @@ class Twitch:
             '--no-warnings',
             '--no-download',
             '--playlist-items', '1'
-        ], use_cookies=False)
+        ], use_cookies=False, op=self.op)
 
         # Output is a table: a header row (ID WIDTH HEIGHT URL), then one row
         # per thumbnail. Lines with '[' or 'has no' are yt-dlp info lines.
@@ -156,18 +180,83 @@ class Twitch:
         }
 
     def get_videos(self):
-        l.log("twitch", "Getting videos for channel")
-        result = run_ytdlp([
-            '--print', METADATA_FORMAT,
-            '--dateafter', f"today-{days_after}days",
+        """Return the new video lines (newest first), as JSON text lines.
+
+        First list only the IDs (cheap). Then load full metadata for the IDs that
+        are not in the library yet, in small groups. Loading stops at the first
+        video older than days_dateafter: the rest is older too.
+        """
+        l.log("twitch", "Listing videos for channel")
+        output = run_ytdlp([
+            '--flat-playlist',
+            '--print', 'id',
             '--playlist-start', '1',
             '--playlist-end', videos_limit,
             '--ignore-errors',
             '--no-warnings',
+            *_sleep_requests_args(),
             f'{self.twitch_channel_url}/videos'
-        ]).split('\n')
-        l.log("twitch", f"Got {len(result)} video entries")
-        return result
+        ], op=self.op)
+        ids = []
+        for line in output.splitlines():
+            line = line.strip()
+            if re.fullmatch(r'v\d+', line) and line not in ids:
+                ids.append(line)
+
+        known_texts = read_strm_texts(f"{media_folder}/{sanitize(self.channel)}")
+        skipped = scan_cache.skipped(self.cache_key)
+        wanted = []
+        for video_id in ids:
+            if any(video_id in text for text in known_texts):
+                if stop_on_existing:
+                    l.log("twitch", f'Video {video_id} already exists, stop looking for older videos')
+                    break
+                continue
+            if video_id not in skipped:
+                wanted.append(video_id)
+        l.log("twitch", f"Listed {len(ids)} videos, {len(wanted)} to load")
+
+        cutoff = (datetime.now() - timedelta(days=_config_int("days_dateafter", 10))).strftime('%Y%m%d')
+        lines, failed, first_old = [], [], None
+        for start in range(0, len(wanted), DETAIL_BATCH_SIZE):
+            batch = wanted[start:start + DETAIL_BATCH_SIZE]
+            if start:
+                _pause_between_batches()
+            l.log("twitch", f"Loading videos {start + 1}-{start + len(batch)} of {len(wanted)}...")
+            output = run_ytdlp([
+                '--print', METADATA_FORMAT,
+                '--ignore-errors',
+                '--no-warnings',
+                *[f'https://www.twitch.tv/videos/{video_id[1:]}' for video_id in batch]
+            ], op=self.op)
+            if _cooling_down(self.op):
+                break  # Twitch asked us to slow down: stop, remember nothing
+            got = set()
+            for line in output.splitlines():
+                line = line.strip()
+                try:
+                    data = json.loads(line) if line.startswith('{') else None
+                except ValueError:
+                    data = None
+                if not isinstance(data, dict) or not data.get('id'):
+                    continue
+                got.add(data['id'])
+                upload_date = str(data.get('upload_date') or '')
+                if upload_date and upload_date < cutoff:
+                    first_old = first_old or data['id']
+                    continue
+                lines.append(line)
+            failed += [video_id for video_id in batch if video_id not in got]
+            if first_old:
+                break
+
+        if first_old:
+            kept = {json.loads(line)['id'] for line in lines}
+            too_old = [i for i in wanted[wanted.index(first_old):] if i not in kept] if first_old in wanted else []
+            scan_cache.skip(self.cache_key, too_old, OLD_SKIP_DAYS * 86400)
+        scan_cache.skip(self.cache_key, failed, FAILED_SKIP_HOURS * 3600)
+        l.log("twitch", f"Got {len(lines)} new video entries")
+        return lines
 ## -- END
 
 recent_requests = TTLCache(maxsize=200, ttl=30)
@@ -203,6 +292,31 @@ episode_format = str(config.get("episode_format", "sequential")).lower()
 video_quality = str(config.get("video_quality", "best")).strip().lower()
 
 
+def _config_int(key, default):
+    try:
+        return int(config[key])
+    except Exception:
+        return default
+
+
+# Stop reading a channel's video list at the first video that already has an STRM
+stop_on_existing = str(config.get("stop_on_existing", "False")).strip().lower() in ("true", "1", "yes", "on")
+# Random wait (in seconds) between channels. 0 and 0 = no wait.
+channel_delay_min = max(0, _config_int("channel_delay_min", 0))
+channel_delay_max = max(channel_delay_min, _config_int("channel_delay_max", 0))
+# Seconds yt-dlp waits between its requests when listing IDs. Also the base of the pause
+# between groups of videos being loaded (0 = no wait).
+try:
+    request_sleep_seconds = max(0.0, float(config.get("request_sleep_seconds", 0.75)))
+except (TypeError, ValueError):
+    request_sleep_seconds = 0.75
+# Days to keep the channel name and images before asking Twitch again
+channel_info_refresh_days = max(1, _config_int("channel_info_refresh_days", 7))
+# Videos are loaded in small groups. Loading stops at the first video older than days_dateafter.
+DETAIL_BATCH_SIZE = 5
+scan_cache = ScanCache(os.path.join(media_folder, ".scan_cache.json"))
+
+
 def get_video_format_selector(default_selector='best'):
     return format_selector(video_quality, default_selector)
 
@@ -212,12 +326,56 @@ def set_cookies_to_command(command):
         command.extend([f'--{cookies}', cookie_value])
 
 
-def run_ytdlp(args, use_cookies=True):
-    """Run yt-dlp (with the cookies from the config) and return the output text."""
+GLOBAL = polite.TWITCH_GLOBAL
+
+
+def _cooling_down(op=None):
+    return polite.remaining(GLOBAL) > 0 or bool(op and polite.remaining(op) > 0)
+
+
+def _cooldown_response(op):
+    """503 with Retry-After while `op` (or all of Twitch) is cooling down, else None."""
+    wait = max(polite.remaining(op), polite.remaining(GLOBAL))
+    if wait <= 0:
+        return None
+    return ("Twitch is rate limiting us. Try again later.", 503,
+            {"Retry-After": str(int(wait) + 1)})
+
+
+def run_ytdlp(args, use_cookies=True, op=None):
+    """Run yt-dlp (with the cookies from the config) and return the output text.
+
+    op names the operation for cooldowns (for example "extract:<id>").
+    While it, or the global cooldown, is active yt-dlp is not run and "" is returned.
+    When the output says Twitch asked us to slow down, a cooldown starts.
+    """
+    if _cooling_down(op):
+        l.log("twitch", f"[polite] {op or 'twitch'} is cooling down, yt-dlp not run")
+        return ""
+
     command = ['yt-dlp', *args]
     if use_cookies:
         set_cookies_to_command(command)
-    return w.worker(command).output() or ""
+    output = w.worker(command).output() or ""
+
+    if polite.looks_rate_limited(output):
+        delay = polite.record_failure(op or GLOBAL, base=30.0, cap=1800.0)
+        polite.record_failure(GLOBAL, base=60.0, cap=1800.0)
+        l.log("twitch", f"[polite] Twitch asked us to slow down ({op or 'twitch'}). Cooling down {delay:.0f}s")
+    else:
+        polite.record_success(op or GLOBAL)
+    return output
+
+
+def _pause_between_batches():
+    """Short random pause between groups of videos. Not inside one video: yt-dlp
+    would then sleep before each of its many requests and a group takes minutes."""
+    if request_sleep_seconds > 0:
+        time.sleep(random.uniform(1, 3) * request_sleep_seconds)
+
+
+def _sleep_requests_args():
+    return ['--sleep-requests', str(request_sleep_seconds)] if request_sleep_seconds > 0 else []
 ## -- END
 
 
@@ -308,15 +466,49 @@ def _episode_nfo_data(metadata, twitch_channel, item_name, title, sorttitle, epi
     }
 
 
+def _only_videos_before_first_existing(lines, channel_path, twitch_channel):
+    """Keep the video lines that come before the first one with an existing STRM.
+
+    `lines` must be newest first (the order yt-dlp returns).
+    """
+    new_lines = []
+    for line in lines:
+        metadata = parse_twitch_metadata_line(line, twitch_channel, "videos")
+        if metadata and video_id_exists_in_content(channel_path, metadata["video_id"]):
+            l.log("twitch", f'Video {metadata["video_id"]} already exists, stop looking for older videos')
+            break
+        new_lines.append(line)
+    return new_lines
+
+
+def _wait_between_channels():
+    if channel_delay_max <= 0:
+        return
+    delay = random.uniform(channel_delay_min, channel_delay_max)
+    l.log("twitch", f'Waiting {delay:.1f}s before the next channel...')
+    time.sleep(delay)
+
+
 ## -- MANDATORY TO_STRM FUNCTION
 def to_strm(method):
     use_mmdd = episode_format == 'mmdd'
     use_yyyymmdd = episode_format == 'yyyymmdd'
 
-    for twitch_channel in channels:
+    # Random order: if a cooldown ends the scan early, the same channels are not always the ones missed
+    scan_order = random.sample(list(channels), len(channels))
+    for index, twitch_channel in enumerate(scan_order):
+        if polite.remaining(GLOBAL) > 0:
+            l.log("twitch", "[polite] Twitch is rate limiting us. Scan stopped, it will run again later.")
+            break
+        if index > 0:
+            _wait_between_channels()
         l.log("twitch", f"Preparing channel {twitch_channel}")
         twitch_channel = twitch_channel.replace('https://www.twitch.tv/', '').strip('/')
         twitch = Twitch(twitch_channel)
+        if _cooling_down(twitch.op):
+            # The answers are empty. Do not touch the files (an empty live check would remove the live STRM).
+            l.log("twitch", f"[polite] {twitch_channel} skipped, cooling down")
+            continue
 
         channel_folder = sanitize(twitch_channel)
         channel_path = f"{media_folder}/{channel_folder}"
@@ -379,8 +571,12 @@ def to_strm(method):
         ## -- END
 
         ## -- GET VIDEOS TAB
+        # Videos are newest first here. Cut the list at the first existing video.
+        video_lines = twitch.videos
+        if stop_on_existing:
+            video_lines = _only_videos_before_first_existing(video_lines, channel_path, twitch_channel)
         # Reverse video list so oldest videos get lower episode numbers
-        for line in reversed(twitch.videos):
+        for line in reversed(video_lines):
             metadata = parse_twitch_metadata_line(line, twitch_channel, "videos")
             if not metadata:
                 continue
@@ -452,12 +648,22 @@ def _resolve_twitch_source(twitch_id):
             '--no-warnings',
             page_url,
             '--get-url'
-        ])
+        ], op=f"extract:{twitch_id}")
         # yt-dlp may print more than one line; use the first URL
         urls = [line.strip() for line in output.splitlines() if line.strip().startswith('http')]
         if urls:
             return page_url, urls[0]
     return None, None
+
+
+def _extraction_failed(op, message):
+    """Log a failed extraction. Start a cooldown so repeated requests do not retry at once.
+    Answer 503 if Twitch asked us to slow down, otherwise 404."""
+    l.log("twitch", message)
+    if _cooling_down(op):
+        return _cooldown_response(op)
+    polite.record_failure(op, base=30.0, cap=600.0)
+    return "Stream not found.", 404
 
 
 ## --  REDIRECT VIDEO DATA
@@ -467,10 +673,14 @@ def direct(twitch_id, remote_addr):
         l.log("twitch", f'[{remote_addr}] Playing {twitch_id}')
         recent_requests[cache_key] = time.time()
 
+    op = f"extract:{twitch_id}"
+    blocked = _cooldown_response(op)
+    if blocked:
+        return blocked
+
     page_url, stream_url = _resolve_twitch_source(twitch_id)
     if not stream_url:
-        l.log("twitch", f"No stream URL found for {twitch_id}")
-        return "Stream not found.", 404
+        return _extraction_failed(op, f"No stream URL found for {twitch_id}")
 
     return _make_hls_master_response(stream_url)
 
@@ -498,10 +708,14 @@ def _make_hls_master_response(media_playlist_url):
 
 
 def bridge(twitch_id):
+    op = f"extract:{twitch_id}"
+    blocked = _cooldown_response(op)
+    if blocked:
+        return blocked
+
     page_url, stream_url = _resolve_twitch_source(twitch_id)
     if not page_url:
-        l.log("twitch", f"No stream found for {twitch_id}")
-        return "Stream not found.", 404
+        return _extraction_failed(op, f"No stream found for {twitch_id}")
 
     command = [
         'yt-dlp',
